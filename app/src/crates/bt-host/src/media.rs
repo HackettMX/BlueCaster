@@ -38,6 +38,8 @@ pub struct MediaPacket {
     pub marker: bool,
     /// When the packet entered the send queue
     pub queued_at: Option<Instant>,
+    /// Number of packets of the same codec frame queued immediately after this one.
+    pub frame_packets_after: u8,
 }
 
 impl Default for MediaPacket {
@@ -49,6 +51,7 @@ impl Default for MediaPacket {
             rtp: true,
             marker: false,
             queued_at: None,
+            frame_packets_after: 0,
         }
     }
 }
@@ -85,8 +88,13 @@ pub(crate) fn drop_stale(media: &mut rtrb::Consumer<MediaPacket>, stats: &LinkSt
         if waited < max_wait && media.slots() < MEDIA_QUEUE_PACKETS {
             break;
         }
-        let _ = media.pop();
-        dropped += 1;
+        // The producer publishes the whole frame together and the consumer is unique.
+        let frame_packets = usize::from(packet.frame_packets_after) + 1;
+        for _ in 0..frame_packets {
+            if media.pop().is_ok() {
+                dropped += 1;
+            }
+        }
         waited = Duration::ZERO;
     }
     stats.queue_wait_ms.store(waited.as_millis() as u32, Ordering::Relaxed);
@@ -133,6 +141,33 @@ impl MediaSink {
                 false
             }
         }
+    }
+
+    /// Enqueue the two fragments of a prerecorded test frame together.
+    pub fn send_pair(&mut self, first: &MediaPacket, second: &MediaPacket) -> bool {
+        self.send_frame([*first, *second].into_iter())
+    }
+
+    /// Publish all packets of one encoded frame together, or drop them all.
+    pub fn send_frame(&mut self, packets: impl ExactSizeIterator<Item = MediaPacket>) -> bool {
+        let count = packets.len();
+        if !self.is_streaming() || !(1..=3).contains(&count) {
+            return false;
+        }
+        let Ok(chunk) = self.producer.write_chunk_uninit(count) else {
+            self.stats.queue_drops.fetch_add(count as u64, Ordering::Relaxed);
+            return false;
+        };
+        let now = Some(Instant::now());
+        chunk.fill_from_iter(packets.enumerate().map(|(index, packet)| MediaPacket {
+            queued_at: now,
+            frame_packets_after: (count - index - 1) as u8,
+            ..packet
+        }));
+        let depth = self.depth();
+        self.stats.queue_depth.store(depth, Ordering::Relaxed);
+        self.remote.wake();
+        true
     }
 
     /// The stream is started: packets sent now go out
@@ -191,6 +226,57 @@ mod tests {
 
     fn packet(timestamp: u32) -> MediaPacket {
         MediaPacket { timestamp, ..Default::default() }
+    }
+
+    #[test]
+    fn fragmented_frames_are_queued_atomically() {
+        let (stats, mut sink, mut consumer) = streaming_queue();
+        for ts in 0..MEDIA_QUEUE_PACKETS as u32 - 1 {
+            assert!(sink.send(&packet(ts)));
+        }
+        let (first, second) = (packet(100), packet(101));
+        assert!(!sink.send_pair(&first, &second));
+        assert_eq!(sink.depth(), MEDIA_QUEUE_PACKETS as u32 - 1);
+        assert_eq!(stats.queue_drops.load(Ordering::Relaxed), 2);
+        while consumer.pop().is_ok() {}
+        assert!(sink.send_pair(&first, &second));
+        let (first, second) = (consumer.pop().unwrap(), consumer.pop().unwrap());
+        assert_eq!((first.timestamp, second.timestamp), (100, 101));
+        assert_eq!(first.queued_at, second.queued_at);
+        assert!(consumer.is_empty());
+    }
+
+    #[test]
+    fn three_fragments_are_queued_or_dropped_as_one_frame() {
+        let (stats, mut sink, consumer) = streaming_queue();
+        assert!(sink.send_frame([packet(1); 3].into_iter()));
+        for ts in 2..MEDIA_QUEUE_PACKETS as u32 - 2 {
+            assert!(sink.send(&packet(ts)));
+        }
+        assert!(!sink.send_frame([packet(100); 3].into_iter()));
+        assert_eq!(consumer.slots(), MEDIA_QUEUE_PACKETS - 1);
+        assert_eq!(stats.queue_drops.load(Ordering::Relaxed), 3);
+        // Even if the first fragment was sent, stale continuations are removed together.
+        let (stats, mut sink, mut consumer) = streaming_queue();
+        assert!(sink.send_frame([packet(1); 3].into_iter()));
+        let first = consumer.pop().unwrap();
+        assert_eq!(first.frame_packets_after, 2);
+        assert_eq!(consumer.peek().unwrap().frame_packets_after, 1);
+        let expired_at = first.queued_at.unwrap() + stats.queue_max_wait();
+        assert_eq!(drop_stale(&mut consumer, &stats, expired_at), 2);
+        assert!(consumer.is_empty());
+    }
+
+    #[test]
+    fn full_queue_drops_both_fragments_of_its_oldest_frame() {
+        let (stats, mut sink, mut consumer) = streaming_queue();
+        assert!(sink.send_pair(&packet(1), &packet(1)));
+        for ts in 2..MEDIA_QUEUE_PACKETS as u32 {
+            assert!(sink.send(&packet(ts)));
+        }
+        let queued = consumer.peek().unwrap().queued_at.unwrap();
+        assert_eq!(drop_stale(&mut consumer, &stats, queued), 2);
+        assert_eq!(consumer.peek().unwrap().timestamp, 2);
     }
 
     #[test]

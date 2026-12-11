@@ -88,7 +88,7 @@ pub fn codec_stop_text(state: StreamState, codec_stop: Option<&CodecStop>) -> Op
 /// error's text is in its panel, with the fix (one the codec caused named
 /// in a few words)
 pub fn status_text(state: StreamState, message: &Msg, codec_stop: Option<&CodecStop>) -> String {
-    if state == StreamState::Error {
+    if state == StreamState::Error && !message.key.starts_with("error.l2hc_") {
         return codec_stop_text(state, codec_stop).unwrap_or_else(|| t("status.error"));
     }
     if MIC_NOTES.contains(&message.key.as_str()) {

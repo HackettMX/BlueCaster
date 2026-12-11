@@ -201,7 +201,7 @@ fn a_device_never_connected_shows_sbc_alone_until_every_codec_is_shown() {
     assert_eq!(new.cards[0].support, None);
     let all = cards(&snap, NEW, false);
     assert!(ids(&all).contains(&"aac") && ids(&all).contains(&"ldac"));
-    // Opus 05 only in developer mode; SSC for everyone
+    // Opus 05 only in developer mode; manual L2HC can be tried from the full list
     assert_eq!(all.cards.len(), CARD_ORDER.len() - 1);
     assert!(!ids(&all).contains(&"opus05") && ids(&all).contains(&"ssc"));
 }
@@ -279,6 +279,26 @@ fn shows_pipewires_opus_only_in_developer_mode_one_chosen_falls_back_without_it(
     let on = cards(&snap, XM5, false);
     assert!(ids(&on).contains(&"opus05"));
     assert_eq!(on.picked.as_deref(), Some("opus05"));
+}
+
+#[test]
+fn l2hc_is_manual_and_discovered_huawei_sinks_show_in_the_filtered_list() {
+    let mut snap = snapshot();
+    assert!(ids(&cards(&snap, XM5, false)).contains(&"l2hc"));
+    assert!(!ids(&cards(&snap, XM5, true)).contains(&"l2hc"));
+    snap.devices.iter_mut().find(|d| d.address == XM5).unwrap().codecs_on_request.push("l2hc".into());
+    let model = cards(&snap, XM5, true);
+    assert!(ids(&model).contains(&"l2hc"));
+    let wh = entry(&snap, XM5);
+    let shown = shown_profile(&snap, &wh);
+    assert!(forced_for(&snap, &wh, &shown, model.picked.as_deref(), "l2hc"));
+    assert!(crate::view::home::codec_picker(&snap, &wh).choices.iter().any(|id| id == "l2hc"));
+    let next = chosen_profile(&shown, false, "l2hc", None, None, false);
+    assert!(next.codec_forced);
+    set_profile(&mut snap, XM5, |p| *p = next);
+    let wh = entry(&snap, XM5);
+    assert_eq!(picked_codec(&snap, &wh, false, &CARD_ORDER).as_deref(), Some("l2hc"));
+    assert_eq!(picked_codec(&snap, &wh, true, &CARD_ORDER).as_deref(), Some("ldac"));
 }
 
 // ---- codec cards ----

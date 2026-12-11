@@ -641,6 +641,15 @@ pub struct RemoteSep {
     pub seid: u8,
 }
 
+/// A Huawei vendor sink as advertised, without interpreting its codec data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HuaweiVendorSink {
+    pub seid: u8,
+    pub codec_id: u16,
+    /// Bytes following the vendor and codec IDs in Media Codec Information.
+    pub data: Vec<u8>,
+}
+
 /// What the remote reported during capability discovery
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemoteCaps {
@@ -686,6 +695,10 @@ pub struct RemoteCaps {
     pub opus05_frames: u8,
     pub opus05_bitrate: u16,
     pub opus05_bidi: bool,
+    /// Huawei L2HC capabilities for the manual probe, never a playable codec.
+    pub l2hc_probe_peers: Vec<crate::l2hc::Peer>,
+    /// Advertised Huawei vendor sinks, for diagnostics only.
+    pub huawei_vendor_sinks: Vec<HuaweiVendorSink>,
     pub ssc: Option<RemoteSep>,
     /// SSC codec information byte 6 (the modes and flags, `SSC_*`)
     pub ssc_caps: u8,
@@ -737,6 +750,7 @@ impl RemoteCaps {
             CodecKind::FastStream => self.faststream,
             CodecKind::AptxAdaptive => self.aptxad,
             CodecKind::Ssc => self.ssc,
+            CodecKind::L2hc => None,
         }
     }
 
@@ -891,6 +905,20 @@ impl RemoteCaps {
             return VendorCapability::TooShort;
         };
         let byte = |i: usize| info.get(i).copied().unwrap_or(0);
+        if vid == crate::l2hc::VENDOR_ID {
+            let data = &info[6..];
+            if !self
+                .huawei_vendor_sinks
+                .iter()
+                .any(|sink| sink.seid == seid && sink.codec_id == cid && sink.data == data)
+            {
+                self.huawei_vendor_sinks.push(HuaweiVendorSink { seid, codec_id: cid, data: data.to_vec() });
+            }
+            if cid == crate::l2hc::CODEC_ID {
+                self.l2hc_probe_peers.push(crate::l2hc::Peer::from_capabilities(seid, info));
+                return VendorCapability::Ignored(CodecKind::L2hc, "L2HC is manual-only");
+            }
+        }
         if vid == LDAC_VENDOR_ID && cid == LDAC_CODEC_ID {
             self.ldac = Some(RemoteSep { seid });
             self.ldac_rates = byte(6) & LDAC_FREQ_ALL;
@@ -1067,6 +1095,7 @@ impl RemoteCaps {
         };
         match kind {
             _ if !self.has(kind) => Vec::new(),
+            CodecKind::L2hc => Vec::new(),
             CodecKind::Sbc | CodecKind::SbcXq => self.sbc_caps.map(|c| c.sample_rates()).unwrap_or_default(),
             CodecKind::Aac => self.aac_caps.map(|c| c.sample_rates()).unwrap_or_default(),
             CodecKind::Ldac => {
@@ -1323,7 +1352,7 @@ impl RemoteCaps {
             }
             CodecKind::Opus05 => caps.opus05_bitrate = 0,
             CodecKind::Ssc => caps.ssc_caps = (caps.ssc_caps | SSC_CAPS) & !SSC_NO_UHQ,
-            CodecKind::AptxAdaptive | CodecKind::Opus => {}
+            CodecKind::AptxAdaptive | CodecKind::Opus | CodecKind::L2hc => {}
         }
         caps
     }
@@ -1377,9 +1406,27 @@ impl RemoteCaps {
         self.opus05_frames = 0;
         self.opus05_bitrate = 0;
         self.opus05_bidi = false;
+        self.l2hc_probe_peers.clear();
         self.ignored.retain(|(k, _)| !k.developer_only());
         debug_assert!(CodecKind::ALL.iter().all(|&k| !k.developer_only() || !self.has(k)));
         self
+    }
+
+    /// Make the explicit L2HC probe request. If unadvertised, use the
+    /// same sink choice as other forced codecs: SBC's free SEP first.
+    pub fn l2hc_probe_configuration(
+        &self,
+        profile: crate::l2hc::Profile,
+    ) -> Result<(Configuration, bool), crate::l2hc::ProbeError> {
+        crate::l2hc::configuration(&self.l2hc_probe_peers, self.any_sep(), profile)
+    }
+
+    /// The compatibility route uses only a discovered Huawei sink, preferring 4C37.
+    /// The remote's advertised CIE is not copied into SET_CONFIGURATION.
+    pub fn huawei_4c37_sink(&self) -> Option<&HuaweiVendorSink> {
+        [crate::l2hc::COMPAT_CODEC_ID, 0x4c36].into_iter().find_map(|id| {
+            self.huawei_vendor_sinks.iter().find(|sink| sink.codec_id == id && (1..=62).contains(&sink.seid))
+        })
     }
 
     /// A SEP of the sink, whatever its codec: SBC's when it has one
@@ -1401,7 +1448,7 @@ impl RemoteCaps {
         .into_iter()
         .flatten()
         .next()
-        .or(self.ignored.first().map(|&(_, sep)| sep))
+        .or_else(|| self.ignored.iter().find(|(k, _)| *k != CodecKind::L2hc).map(|&(_, sep)| sep))
     }
 
     /// The best codec both sides have (Auto)
@@ -1532,12 +1579,31 @@ impl RemoteCaps {
         tracing::debug!(
             "caps: {kind} configuration for {sample_rate} Hz, {channels} ch, {bits_per_sample} bit, {asks:?}, {sbc:?}"
         );
+        if kind == CodecKind::L2hc {
+            use crate::l2hc::{BITS, CHANNELS, COMPAT_CODEC_INFO, ProbeError, SAMPLE_RATE};
+            if sample_rate != SAMPLE_RATE {
+                return Err(ConfigError::SampleRate(kind, sample_rate));
+            }
+            if channels != CHANNELS {
+                return Err(ConfigError::Channels(kind, channels as u8));
+            }
+            if bits_per_sample != BITS {
+                return Err(ConfigError::BitDepth(kind, bits_per_sample));
+            }
+            let sink = self.huawei_4c37_sink().ok_or(ConfigError::L2hc(ProbeError::NoFreeSink))?;
+            return Ok(Configuration {
+                kind,
+                remote_seid: sink.seid,
+                request: ConfigRequest::Vendor(COMPAT_CODEC_INFO.to_vec()),
+            });
+        }
         let Some(sep) = self.sep(kind) else {
             return Err(ConfigError::NotOffered(kind));
         };
         let remote_seid = sep.seid;
         let mono = channels == 1;
         let request = match kind {
+            CodecKind::L2hc => return Err(ConfigError::NotOffered(kind)),
             CodecKind::Sbc | CodecKind::SbcXq => {
                 if sample_rate != 44100 && sample_rate != 48000 {
                     return Err(ConfigError::SampleRate(kind, sample_rate));
@@ -1873,6 +1939,8 @@ pub enum ConfigError {
     BitDepth(CodecKind, u8),
     #[error("{0} does not support {1} channel(s) here")]
     Channels(CodecKind, u8),
+    #[error(transparent)]
+    L2hc(crate::l2hc::ProbeError),
 }
 
 /// Why the codec of a profile is not used
@@ -1946,10 +2014,11 @@ mod tests {
     use crate::Quality;
 
     #[test]
-    fn forcing_makes_every_codec_configurable_on_a_sbc_only_sink() {
+    fn generic_forcing_configures_non_l2hc_codecs_on_a_sbc_only_sink() {
         let mut caps = RemoteCaps::default();
         caps.add_sbc(3);
-        for kind in CodecKind::ALL.into_iter().filter(|k| k.available()) {
+        // L2HC uses its own manual 24-bit negotiation path.
+        for kind in CodecKind::ALL.into_iter().filter(|k| k.available() && *k != CodecKind::L2hc) {
             let forced = caps.forcing(kind).unwrap();
             assert!(forced.has(kind), "{kind}");
             assert_eq!(forced.configuration(kind, 48000, 2, 16).unwrap().remote_seid, 3, "{kind}");
@@ -2047,6 +2116,70 @@ mod tests {
             assert_eq!(c.remote_seid, 7);
         }
         assert_eq!(RemoteCaps::default().forcing(CodecKind::Sbc), None);
+    }
+
+    #[test]
+    fn l2hc_probe_uses_the_real_sbc_seid_if_unadvertised() {
+        let mut caps = RemoteCaps::default();
+        assert!(matches!(
+            caps.l2hc_probe_configuration(crate::l2hc::Profile::Kbps320),
+            Err(crate::l2hc::ProbeError::NoFreeSink)
+        ));
+        caps.add_aac(10);
+        caps.add_sbc(2);
+        let (config, advertised) = caps.l2hc_probe_configuration(crate::l2hc::Profile::Kbps320).unwrap();
+        assert!(!advertised);
+        assert_eq!(config.kind, CodecKind::L2hc);
+        assert_eq!(config.remote_seid, 2);
+        assert!(matches!(config.request, ConfigRequest::Vendor(info)
+            if info == [0x7D, 0x02, 0, 0, 0x35, 0x4C, 0x02, 0x04, 0x01, 0]));
+    }
+
+    #[test]
+    fn live_l2hc_sends_4c37_only_to_a_discovered_huawei_sink() {
+        let mut caps = RemoteCaps::default();
+        caps.add_sbc(2);
+        caps.add_vendor(14, &crate::l2hc::Profile::Kbps960.codec_info());
+        let configure = |caps: &RemoteCaps| caps.configuration(CodecKind::L2hc, 48000, 2, 24);
+        assert!(matches!(configure(&caps), Err(ConfigError::L2hc(crate::l2hc::ProbeError::NoFreeSink))));
+        caps.add_vendor(18, &[0x7d, 2, 0, 0, 0x36, 0x4c, 1, 4, 1, 0xf0]);
+        let compat = [0x7d, 2, 0, 0, 0x37, 0x4c, 2, 4, 1, 0x60];
+        let config = configure(&caps).unwrap();
+        assert_eq!(config.remote_seid, 18);
+        assert_eq!(config.request, ConfigRequest::Vendor(compat.to_vec()));
+        caps.add_vendor(19, &compat);
+        assert_eq!(configure(&caps).unwrap().remote_seid, 19);
+        assert!(!caps.has(CodecKind::L2hc));
+    }
+
+    #[test]
+    fn l2hc_probe_prefers_an_advertised_match_but_stays_out_of_auto() {
+        let mut caps = RemoteCaps::default();
+        caps.add_sbc(2);
+        let mut unsupported = crate::l2hc::Profile::Kbps320.codec_info();
+        unsupported[8] = 0x08; // 960 kbps only
+        caps.add_vendor(14, &unsupported);
+        assert!(matches!(
+            caps.l2hc_probe_configuration(crate::l2hc::Profile::Kbps320),
+            Err(crate::l2hc::ProbeError::ProfileNotListed)
+        ));
+        caps.add_vendor(15, &crate::l2hc::Profile::Kbps320.codec_info());
+        caps.add_vendor(16, &unsupported[..6]);
+        caps.add_vendor(17, &crate::l2hc::Profile::Kbps640.codec_info());
+        let (config_640, advertised_640) = caps.l2hc_probe_configuration(crate::l2hc::Profile::Kbps640).unwrap();
+        assert!(advertised_640);
+        assert_eq!(config_640.remote_seid, 17);
+        assert!(matches!(config_640.request, ConfigRequest::Vendor(info) if info[8] == 0x04));
+        assert!(matches!(
+            caps.l2hc_probe_configuration(crate::l2hc::Profile::Kbps480),
+            Err(crate::l2hc::ProbeError::ProfileNotListed)
+        ));
+        let (config, advertised) = caps.l2hc_probe_configuration(crate::l2hc::Profile::Kbps320).unwrap();
+        assert!(advertised);
+        assert_eq!(config.remote_seid, 15);
+        assert!(!caps.has(CodecKind::L2hc));
+        assert!(caps.forcing(CodecKind::L2hc).is_none());
+        assert_eq!(caps.best_in(&AutoOrder::from_keys(&["l2hc", "sbc"])), Some(CodecKind::Sbc));
     }
 
     #[test]
@@ -3237,6 +3370,30 @@ mod tests {
         assert_eq!(ep.codec_type, CODEC_TYPE_VENDOR);
         assert_eq!(ep.caps, ssc_info(0x3E));
         assert_eq!(ep.config, ssc_info(0x28));
+    }
+
+    #[test]
+    fn huawei_vendor_discovery_records_bytes_without_enabling_playback() {
+        let mut caps = RemoteCaps::default();
+        let reported = [(18, 0x4c36, [0x01, 0x04, 0x01, 0xf0]), (7, 0x4c37, [0x02, 0x04, 0x08, 0])];
+        for (seid, codec_id, data) in reported {
+            let mut info = vendor_header(crate::l2hc::VENDOR_ID, codec_id);
+            info.extend(data);
+            for _ in 0..2 {
+                assert_eq!(
+                    caps.add_vendor(seid, &info),
+                    VendorCapability::Unknown { vendor_id: crate::l2hc::VENDOR_ID, codec_id }
+                );
+            }
+        }
+        caps.add_vendor(4, &vendor_header(LDAC_VENDOR_ID, LDAC_CODEC_ID));
+        assert_eq!(
+            caps.huawei_vendor_sinks,
+            reported.map(|(seid, codec_id, data)| HuaweiVendorSink { seid, codec_id, data: data.to_vec() })
+        );
+        assert!(caps.l2hc_probe_peers.is_empty());
+        assert!(!caps.has(CodecKind::L2hc));
+        assert!(caps.forcing(CodecKind::L2hc).is_none());
     }
 
     #[test]

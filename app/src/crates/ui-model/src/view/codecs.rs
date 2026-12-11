@@ -122,7 +122,7 @@ pub fn chosen_profile(
         return base.clone();
     }
     let mut next = with_codec(base, codec, values);
-    next.codec_forced = forced && codec != "auto";
+    next.codec_forced = codec == "l2hc" || (forced && codec != "auto");
     if let Some(order) = order {
         next.codec_order = order_keys(order);
     }
@@ -172,7 +172,7 @@ pub fn picked_codec<O: AsRef<str>>(snap: &Snapshot, entry: &AudioEntry, auto_all
         if blocked {
             return effective_codec(&codec, &known, order);
         }
-        if p.codec_forced {
+        if p.codec_forced || codec == "l2hc" {
             return Some(codec);
         }
         return Some(effective_codec(&codec, &known, order).unwrap_or(codec));
@@ -252,7 +252,7 @@ pub fn device_cards(
     let order: Vec<&'static str> = drag_order.map(<[_]>::to_vec).unwrap_or_else(|| card_order(&shown.codec_order));
     let picked = picked_codec(snap, entry, auto_all, &order);
     let off = crate::profile::device_modes(&snap.settings, &entry.address).codecs_off;
-    // Opus 05's and SSC's cards only in developer mode (issue #86); hidden,
+    // Opus 05 is developer-only; hidden,
     // they keep their place in the order. The codecs the user hid stay,
     // tagged: Home leaves them out, this page is the way back.
     let ids: Vec<&'static str> = offered_codecs(&order, crate::view::developer::developer_codecs(&snap.settings))
@@ -270,7 +270,13 @@ pub fn device_cards(
                 bars: spec.bars,
                 selected: picked.as_deref() == Some(id),
                 // Only supported codecs shown: no "Supported" tag on each
-                support: if hide && support == CodecSupport::Offered { None } else { Some(support) },
+                support: if (hide && support == CodecSupport::Offered)
+                    || (id == "l2hc" && support == CodecSupport::Unknown)
+                {
+                    None
+                } else {
+                    Some(support)
+                },
                 hidden: hidden_by_user(&off, id),
             }
         })
@@ -281,12 +287,18 @@ pub fn device_cards(
 /// On its card, SBC is supported before the first connection too: every
 /// device has it (SBC XQ needs what the device lists, so not it)
 fn shown_support(id: &str, known: &[String], on_request: &[String]) -> CodecSupport {
-    if id == "sbc" && known.is_empty() { CodecSupport::Offered } else { codec_support(id, known, on_request) }
+    match id {
+        "sbc" if known.is_empty() => CodecSupport::Offered,
+        _ => codec_support(id, known, on_request),
+    }
 }
 
 /// A card the device does not offer is asked for anyway (issue #86); the
 /// codec chosen keeps how it was chosen when only its settings change
 pub fn forced_for(snap: &Snapshot, entry: &AudioEntry, shown: &Profile, picked: Option<&str>, id: &str) -> bool {
+    if id == "l2hc" {
+        return true;
+    }
     if id == card_of(&shown.codec, &shown.quality) && Some(id) == picked {
         return shown.codec_forced;
     }

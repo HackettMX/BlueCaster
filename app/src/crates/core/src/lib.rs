@@ -17,6 +17,7 @@ pub mod default_input;
 pub mod devices;
 mod health;
 pub mod hid;
+pub mod l2hc_test;
 pub mod le_channels;
 pub mod le_sets;
 mod le_stream;

@@ -344,7 +344,7 @@ pub struct LinkRadio {
 /// not answer that command (the reading is then skipped for the session).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LinkDetails {
-    /// The piconet clock in µs (Read Clock) and when it was read: a
+    /// The piconet clock in 碌s (Read Clock) and when it was read: a
     /// source-timed aptX Adaptive stream's time base
     pub piconet_clock: Option<(u32, std::time::Instant)>,
     /// The controller does not have Read Clock (or left it unanswered):

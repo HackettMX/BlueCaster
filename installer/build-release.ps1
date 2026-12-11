@@ -252,6 +252,7 @@ if ($doPrograms) {
         'third-party/libopenaptx-LGPL-2.1.txt'    = Join-Path $ext 'libopenaptx/COPYING'
         'third-party/lhdcv5-enc-LICENSE.txt'      = Join-Path $ext 'lhdcv5-enc/LICENSE'
         'third-party/opus-COPYING.txt'            = Join-Path $ext 'opus/COPYING'
+        'third-party/L2HC-native-linux-LICENSE.txt' = Join-Path $repo 'app/src/crates/l2hc-sys/LICENSE.upstream'
         'third-party/ssc-enc-LICENSE.txt'         = Join-Path $ext 'ssc-enc/LICENSE'
         'third-party/aptx-adaptive-LICENSE.txt'   = Join-Path $repo 'app/src/crates/aptx-adaptive/LICENSE'
         # LE Audio (experimental): LC3 encoder and LE Secure Connections' P-256

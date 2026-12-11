@@ -362,6 +362,12 @@ impl Stack {
         unsafe { ffi::rfcomm_send(rfcomm_cid, data.as_ptr() as *mut u8, data.len() as u16) }
     }
 
+    /// Arms the experimental Hiecho discovery for one BR/EDR peer, or disarms it.
+    pub fn huawei_echo_probe(&self, addr: Option<&[u8; 6]>, allow_ack: bool) {
+        // SAFETY: on the BTstack thread; C copies six bytes or accepts null to disarm.
+        unsafe { ffi::bluecaster_huawei_echo_arm(addr.map_or(std::ptr::null(), |a| a.as_ptr()), allow_ack) };
+    }
+
     // ---- classic L2CAP channels (after l2cap_init) ----
 
     /// Opens a basic-mode channel to `psm` of the device, over its ACL link;
@@ -1222,6 +1228,15 @@ impl Stack {
         // SAFETY: on the BTstack thread; the shim copies info (<=
         // CODEC_INFO_MAX bytes) into a persistent buffer.
         unsafe { ffi::bluecaster_set_config_other(a2dp_cid, local_seid, remote_seid, info.as_ptr(), info.len() as u8) }
+    }
+
+    /// SET_CONFIGURATION only; do not automatically OPEN this connection.
+    pub fn a2dp_probe_config_other(&self, cid: u16, local: u8, remote: u8, info: &[u8]) -> u8 {
+        if info.len() > CODEC_INFO_MAX {
+            return crate::consts::ERROR_CODE_INVALID_HCI_COMMAND_PARAMETERS;
+        }
+        // SAFETY: on the BTstack thread; the shim copies the bounded slice.
+        unsafe { ffi::bluecaster_probe_config_other(cid, local, remote, info.as_ptr(), info.len() as u8) }
     }
 
     pub fn a2dp_start_stream(&self, a2dp_cid: u16, local_seid: u8) -> u8 {

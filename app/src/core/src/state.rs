@@ -1302,6 +1302,9 @@ fn saved_devices(
             if c.ldac_on_request() {
                 d.codecs_on_request = vec!["ldac".to_string()];
             }
+            if c.l2hc_on_request {
+                d.codecs_on_request.push("l2hc".into());
+            }
         }
     }
     let sets = le_sets::KnownSets::of(le_sets::load(config_dir));
@@ -8072,6 +8075,7 @@ mod tests {
             "AA:BB:CC:DD:EE:FF".to_string(),
             bluecaster_core::KnownCodecs {
                 keys: vec!["sbc".to_string(), "ldac".to_string()],
+                l2hc_on_request: false,
                 sbc: Some(sbc),
                 caps: vec![bluecaster_core::CodecDeviceCaps {
                     codec: "ldac".into(),
@@ -8104,6 +8108,11 @@ mod tests {
         codecs.get_mut("AA:BB:CC:DD:EE:FF").unwrap().vendor = Some("huawei".into());
         let list = saved_devices(&dir, &scanned, &codecs);
         assert_eq!(list[0].codecs_on_request, ["ldac"]);
+        // A Huawei audio endpoint is a manual option, not a codec offered for Auto.
+        codecs.get_mut("AA:BB:CC:DD:EE:FF").unwrap().l2hc_on_request = true;
+        let list = saved_devices(&dir, &scanned, &codecs);
+        assert_eq!(list[0].codecs_on_request, ["ldac", "l2hc"]);
+        assert_eq!(list[0].codecs, ["sbc", "ldac"]);
         // A codec it streamed with unlisted is among its codecs, marked
         let c = codecs.get_mut("AA:BB:CC:DD:EE:FF").unwrap();
         c.keys = vec!["sbc".into(), "aac".into()];

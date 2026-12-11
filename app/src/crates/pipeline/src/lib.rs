@@ -506,6 +506,7 @@ fn encode_thread(
             }
             timestamp = 0;
             packetizer.reset();
+            encoder.reset();
             rate.reset();
             sink.stats().held_ms.store(0, Ordering::Relaxed);
             if abr {
@@ -666,9 +667,21 @@ fn encode_thread(
             clock.add(started.elapsed(), audio_per_encode);
             match result {
                 Ok(e) if e.bytes > 0 => {
-                    sent += packetizer.push(&encoded[..e.bytes], e.frames, timestamp, &mut |p| {
-                        sink.send(p);
-                    });
+                    if kind == CodecKind::L2hc {
+                        match packetizer.l2hc_packets(&encoded[..e.bytes], e.frames, timestamp) {
+                            Some(packets) => {
+                                let count = packets.len() as u32;
+                                if sink.send_frame(packets) {
+                                    sent += count;
+                                }
+                            }
+                            None => tracing::debug!("L2HC frame cannot fit the media payload limit"),
+                        }
+                    } else {
+                        sent += packetizer.push(&encoded[..e.bytes], e.frames, timestamp, &mut |p| {
+                            sink.send(p);
+                        });
+                    }
                     timestamp = timestamp.wrapping_add(e.frames * per_codec_frame);
                 }
                 Ok(_) => {}

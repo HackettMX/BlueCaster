@@ -10,7 +10,8 @@
 //!   ([`Masker::hide_att_values`] for a device's, such as a coordinated
 //!   set's key; [`Masker::hide_local_att_values`] for the PC's own, such as
 //!   the track title), and the earbuds' description of themselves on their
-//!   vendor's control channel (it holds serial numbers)
+//!   vendor's control channel (it holds serial numbers), and private Huawei
+//!   Echo payloads (which may name another paired device)
 //!
 //! Addresses and names are learned from the fields that carry them, and then
 //! replaced wherever their bytes appear (a profile's own messages, vendor
@@ -186,6 +187,8 @@ struct Edits {
     addresses: Vec<(usize, bool)>,
     /// Names in fields: offset and length
     names: Vec<(usize, usize)>,
+    /// Individual private payloads within a packet
+    zero_ranges: Vec<std::ops::Range<usize>>,
     /// Zeroed from here to the end
     zero_from: Option<usize>,
 }
@@ -329,7 +332,7 @@ impl Masker {
         }
         self.find_addresses(p, &mut fields);
         self.find_names(p, &mut named);
-        if fields.is_empty() && named.is_empty() && edits.zero_from.is_none() {
+        if fields.is_empty() && named.is_empty() && edits.zero_ranges.is_empty() && edits.zero_from.is_none() {
             return out;
         }
         let v = out.to_mut();
@@ -338,6 +341,9 @@ impl Masker {
         }
         for (at, s) in named {
             v[at..at + s.len()].copy_from_slice(&s);
+        }
+        for range in edits.zero_ranges {
+            v[range].fill(0);
         }
         if let Some(from) = edits.zero_from
             && from < v.len()
@@ -460,7 +466,10 @@ impl Masker {
             }
         };
         match cid {
-            CID_SIGNALING if !fragmented => self.signaling(handle, incoming, &p[8..8 + l2_len]),
+            // Classic signaling rarely fragments. Without the full frame,
+            // the private Echo command boundaries cannot always be located.
+            CID_SIGNALING if fragmented => hide(self, e, 8),
+            CID_SIGNALING => self.signaling(handle, incoming, &p[8..8 + l2_len], e),
             // Identity Address Information: address type, address
             CID_SMP if p[8] == 0x09 && p.len() >= 16 => e.addresses.push((10, p[9] == 0x01)),
             CID_ATT => {
@@ -557,7 +566,7 @@ impl Masker {
     }
 
     /// L2CAP signaling: the channels looked into that open and close
-    fn signaling(&mut self, handle: u16, incoming: bool, d: &[u8]) {
+    fn signaling(&mut self, handle: u16, incoming: bool, d: &[u8], e: &mut Edits) {
         let mut off = 0;
         while off + 4 <= d.len() {
             let (code, id, len) = (d[off], d[off + 1], usize::from(le16(d, off + 2)));
@@ -589,6 +598,15 @@ impl Masker {
                             Channel { local_cid: dcid, remote_cid: scid, carries }
                         };
                         self.channels.entry(handle).or_default().push(ch);
+                    }
+                }
+                // Opaque Huawei Echo messages can contain device names and
+                // IDs. Preserve the header, but not other commands' bodies.
+                0x08 | 0x09 => {
+                    if let [0x3f | 0xf3, svc, cmd, ..] = c
+                        && !matches!((*svc, *cmd), (1, 1) | (5, 1) | (8, 10))
+                    {
+                        e.zero_ranges.push(8 + off + 7..8 + off + 4 + len);
                     }
                 }
                 // Disconnection Request: DCID, SCID
@@ -748,6 +766,32 @@ mod tests {
 
     fn connection_complete() -> Vec<u8> {
         [&[0x03, 11, 0, 0x01, 0x00][..], &ADDR, &[1, 0]].concat()
+    }
+
+    #[test]
+    fn private_huawei_echo_is_masked_without_losing_adjacent_discovery() {
+        let private = [0x08, 0xc4, 10, 0, 0x3f, 8, 8, b'N', b'a', b'm', b'e', b'!', 0x12, 0x34];
+        let discovery = [0x09, 8, 7, 0, 0xf3, 5, 1, 1, 2, 3, 4];
+        let p = acl(CID_SIGNALING, &[&private[..], &discovery].concat());
+        let mut mask = Masker::default();
+        let masked = mask.mask(HCI_ACL_DATA_PACKET, true, &p);
+        assert_eq!(masked[..15], p[..15]);
+        assert_eq!(masked[15..22], [0; 7]);
+        assert_eq!(masked[22..], discovery);
+    }
+
+    #[test]
+    fn fragmented_signaling_payload_is_masked_in_both_fragments() {
+        let mut p = acl(CID_SIGNALING, &[0x08, 0xc4, 10, 0, 0x3f, 8, 8, b'N', b'a', b'm', b'e', b'!', 0x12, 0x34]);
+        let rest = p.split_off(14);
+        p[2..4].copy_from_slice(&10u16.to_le_bytes());
+        let cont = [&[1, 0x10, rest.len() as u8, 0][..], &rest].concat();
+        let mut mask = Masker::default();
+        assert_eq!(mask.mask(HCI_ACL_DATA_PACKET, true, &p)[8..], [0; 6]);
+        assert_eq!(mask.mask(HCI_ACL_DATA_PACKET, true, &cont)[4..], [0; 8]);
+        assert_eq!(&*mask.mask(HCI_ACL_DATA_PACKET, false, &cont), &cont);
+        let discovery = acl(CID_SIGNALING, &[0x09, 8, 7, 0, 0xf3, 5, 1, 1, 2, 3, 4]);
+        assert_eq!(&*mask.mask(HCI_ACL_DATA_PACKET, true, &discovery), &discovery);
     }
 
     #[test]

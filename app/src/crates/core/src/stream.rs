@@ -25,6 +25,22 @@ pub struct StreamRequest {
     pub device_name: String,
     /// None = Auto
     pub codec: Option<CodecKind>,
+    /// CLI only: negotiate and disconnect without live audio.
+    pub l2hc_probe_only: bool,
+    /// CLI only: Hiecho and capability discovery, without configuring audio.
+    pub l2hc_echo_probe: bool,
+    /// CLI only: test 0x4C36; open and start only with an explicit clip.
+    pub l2hc_4c36_probe: bool,
+    /// CLI only: one 0x4C37 SET_CONFIGURATION; OPEN/START only with a test clip.
+    pub l2hc_4c37_probe: bool,
+    /// Control experiment: fresh discovery without enabling the private handshake.
+    pub l2hc_4c36_no_echo: bool,
+    /// CLI only: change the opaque final config byte from F0 to 00 for A/B.
+    pub l2hc_4c36_tail_zero: bool,
+    /// CLI only: opt-in generic replies during the Hiecho probe.
+    pub l2hc_echo_ack: bool,
+    /// CLI only: externally encoded L2HC frames for an audible test.
+    pub l2hc_test_playback: Option<crate::l2hc_test::Clip>,
     pub codec_fallback: bool,
     /// `codec` was chosen though the device did not offer it: it is asked
     /// for anyway, with no fallback (the profile's `codec_forced`)
@@ -481,6 +497,9 @@ pub struct SourceInfo {
 pub struct KnownCodecs {
     /// Codec keys ([`codec_keys`])
     pub keys: Vec<String>,
+    /// A free Huawei sink was seen; L2HC can be tried manually, never auto-selected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub l2hc_on_request: bool,
     /// Its SBC endpoint's capabilities, when it said
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sbc: Option<SbcDeviceCaps>,
@@ -551,6 +570,7 @@ impl KnownCodecs {
     pub fn of(remote: &caps::RemoteCaps) -> KnownCodecs {
         KnownCodecs {
             keys: codec_keys(remote),
+            l2hc_on_request: remote.huawei_4c37_sink().is_some(),
             sbc: remote.sbc_caps.as_ref().map(sbc_device_caps),
             caps: codec_device_caps(remote),
             hi_res_asked: false,
@@ -1291,6 +1311,27 @@ fn check_link(lost: bool, stalled: bool, stale: bool, suspending: bool) -> LinkC
     }
 }
 
+/// One retry is useful for a transient failure, but a successful START is
+/// not proof the sink accepts this encoder's frames. Keep this across STARTs.
+#[derive(Default)]
+struct L2hcEarlyLoss {
+    consecutive: u8,
+}
+
+impl L2hcEarlyLoss {
+    const WINDOW: Duration = Duration::from_secs(3);
+    const LIMIT: u8 = 2;
+
+    fn record(&mut self, stream_age: Duration) -> bool {
+        if stream_age >= Self::WINDOW {
+            self.consecutive = 0;
+            return false;
+        }
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.consecutive >= Self::LIMIT
+    }
+}
+
 /// The headphones ended the link themselves (turned off). Headphones that
 /// switch off release A2DP first and drop the link a moment later, so a
 /// release is given that moment before reconnecting.
@@ -1532,6 +1573,7 @@ fn picked_rate(remote: &RemoteCaps, kind: CodecKind, preferred: u32, quality: co
         CodecKind::FastStream => remote.pick_faststream_sample_rate(preferred),
         CodecKind::AptxAdaptive => remote.pick_aptxad_sample_rate(preferred, quality.for_codec(kind)),
         CodecKind::Opus | CodecKind::Opus05 => 48000,
+        CodecKind::L2hc => codec::l2hc::SAMPLE_RATE,
         CodecKind::Ssc => remote.pick_ssc_sample_rate(preferred),
         CodecKind::Aac => remote.pick_aac_sample_rate(preferred),
         CodecKind::Sbc | CodecKind::SbcXq if preferred != 44100 => 48000,
@@ -1811,7 +1853,7 @@ fn start_pipeline(
 ) -> (Pipeline, CaptureInput) {
     // The queue guard takes the queue depth as ABR does
     let abr = encoder.abr_active() || encoder.queue_guard_active();
-    let hold = codec::dev::overrides().encode_at_send;
+    let hold = codec::dev::overrides().encode_at_send && encoder.kind() != CodecKind::L2hc;
     if hold {
         tracing::info!("encode at send time: audio waits unencoded while the send queue is backed up (developer mode)");
     }
@@ -1929,6 +1971,27 @@ impl crate::voice::A2dp for A2dpSide<'_> {
 /// session ends (after any restart during it)
 struct StreamedMark<'a>(&'a Inner, [u8; 6]);
 
+/// Keeps Hiecho scoped to one live stream, including late requests. A stack
+/// restart replaces the reference; the preceding stack has already shut down.
+#[derive(Default)]
+struct LiveHuaweiEcho(std::cell::RefCell<Option<Arc<BtHost>>>);
+
+impl LiveHuaweiEcho {
+    fn arm(&self, host: &Arc<BtHost>, device: [u8; 6]) -> Result<(), ConnectFailure> {
+        host.arm_huawei_echo(device, true)?;
+        self.0.replace(Some(host.clone()));
+        Ok(())
+    }
+}
+
+impl Drop for LiveHuaweiEcho {
+    fn drop(&mut self) {
+        if let Some(host) = self.0.get_mut().take() {
+            host.end_huawei_echo_probe();
+        }
+    }
+}
+
 /// Ends the AirPods control channel with the session
 struct AppleMark<'a>(&'a Inner);
 
@@ -2003,6 +2066,72 @@ fn assumed_refused(taken: bool, failure: &ConfigFailure) -> bool {
     taken && matches!(failure, ConfigFailure::Host(ConfigureError::Refused))
 }
 
+/// Test AVDTP start, optionally followed by a finite, pre-encoded test clip.
+/// No capture, encoder, fallback or automatic reconnect is used.
+fn run_l2hc_probe(inner: &Inner, host: &BtHost, remote: &RemoteCaps, playback: Option<&crate::l2hc_test::Clip>) {
+    use codec::l2hc::ProbeError;
+
+    let result = (|| {
+        if inner.stop_requested() {
+            return Ok(Msg::new("status.ready"));
+        }
+        let profile = playback.map(crate::l2hc_test::Clip::profile).unwrap_or_default();
+        let kbps = profile.kbps();
+        let (config, advertised) = remote.l2hc_probe_configuration(profile).map_err(|e| match e {
+            ProbeError::NoFreeSink => Msg::new("error.l2hc_probe_no_sink"),
+            ProbeError::ProfileNotListed => Msg::with("error.l2hc_probe_profile", &[&kbps]),
+        })?;
+        let seid = config.remote_seid;
+        tracing::info!(
+            "L2HC probe: SEID {seid} ({}), SET_CONFIGURATION {:02X?}, 48 kHz / 24-bit / {kbps} kbps; no fallback",
+            if advertised { "advertised" } else { "forced on a discovered audio sink" },
+            profile.codec_info(),
+        );
+        inner.notify(StreamState::Connecting, Msg::with("status.l2hc_probe", &[&seid]));
+        let mtu = host.configure_probe(&config).map_err(|e| {
+            tracing::info!("L2HC probe: SET_CONFIGURATION / OPEN failed on SEID {seid}: {e:?}");
+            let key = match e {
+                ConfigureError::NoAnswer => "error.l2hc_probe_no_answer",
+                _ => "error.l2hc_probe_config",
+            };
+            Msg::with(key, &[&seid])
+        })?;
+        if inner.stop_requested() {
+            return Ok(Msg::new("status.ready"));
+        }
+        let playback = playback
+            .map(|playback| playback.prepare(mtu))
+            .transpose()
+            .map_err(|required| Msg::with("error.l2hc_probe_clip_mtu", &[&mtu, &required]))?;
+        if !host.start_stream() {
+            tracing::info!(
+                "L2HC probe: OPEN succeeded (SEID {seid}, media payload {mtu}), but START was not acknowledged"
+            );
+            return Err(Msg::with("error.l2hc_probe_start", &[&seid]));
+        }
+        if let Some(playback) = playback {
+            tracing::info!(
+                "L2HC test clip: SET_CONFIGURATION / OPEN / START accepted (SEID {seid}, media payload {mtu})"
+            );
+            inner.notify(StreamState::Connecting, Msg::new("status.l2hc_probe_clip_sending"));
+            return crate::l2hc_test::send(inner, host, playback);
+        }
+        tracing::info!(
+            "L2HC probe: SET_CONFIGURATION / OPEN / START accepted (SEID {seid}, media payload {mtu}); no audio sent"
+        );
+        Ok(Msg::with("status.l2hc_probe_passed", &[&seid, &mtu]))
+    })();
+    host.disconnect();
+    if inner.stop_requested() {
+        inner.notify(StreamState::Idle, Msg::new("status.ready"));
+    } else {
+        match result {
+            Ok(msg) => inner.notify(StreamState::Idle, msg),
+            Err(msg) => inner.notify(StreamState::Error, msg),
+        }
+    }
+}
+
 /// One connection of [`run`]; `again` set: connect anew
 fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>) {
     let addr = bt_host::addr_str(&req.device);
@@ -2017,6 +2146,13 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
     tracing::debug!("stream: request {:?}", req.redacted());
     let stopped = || inner.stop_requested();
     let session_start = Instant::now();
+    let l2hc = req.codec == Some(CodecKind::L2hc);
+    let l2hc_probe = l2hc && (req.l2hc_probe_only || req.l2hc_test_playback.is_some());
+    let l2hc_live = l2hc && !l2hc_probe && !req.l2hc_echo_probe && !req.l2hc_4c36_probe && !req.l2hc_4c37_probe;
+    let l2hc_profile = codec::l2hc::LIVE_PROFILE;
+    if l2hc_live && let Err(required) = l2hc_profile.chunk_bytes(req.max_media_payload.into()) {
+        return inner.notify(StreamState::Error, Msg::with("error.l2hc_live_mtu", &[&l2hc_profile.kbps(), &required]));
+    }
 
     inner.notify(StreamState::Connecting, Msg::new("status.initializing_btstack"));
     let mut host = match inner.host_for_stream(req.device) {
@@ -2046,12 +2182,117 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
 
     // ---- connect ----
     inner.notify(StreamState::Connecting, Msg::new("status.connecting_device"));
-    let connect = |h: &BtHost| {
+    if req.l2hc_4c36_probe || req.l2hc_4c37_probe {
+        use bt_host::HuaweiCodecProbe::*;
+        let v2 = req.l2hc_4c37_probe;
+        let codec_id = if v2 { 0x4c37 } else { 0x4c36 };
+        let clip = req.l2hc_test_playback.as_ref();
+        let discovery = if req.l2hc_4c36_no_echo {
+            tracing::info!("4C36: fresh AVDTP discovery without the private Hiecho handshake");
+            host.connect_fresh(req.device)
+        } else {
+            host.connect_huawei_echo_probe(req.device, req.l2hc_echo_ack, v2 || clip.is_some())
+        };
+        let result = (|| {
+            let caps = discovery.map_err(|f| rom_or(&host, connect_error(Some(f))))?;
+            if stopped() {
+                return Ok(Msg::new("status.ready"));
+            }
+            let probe = if v2 {
+                host.probe_huawei_4c37(&caps, clip.is_some())
+            } else {
+                host.probe_huawei_4c36(&caps, clip.is_some(), req.l2hc_4c36_tail_zero)
+            };
+            match probe {
+                Accepted(seid) => Ok(Msg::with(
+                    if v2 { "status.huawei_4c37_accepted" } else { "status.huawei_4c36_accepted" },
+                    &[&seid],
+                )),
+                Opened { seid, mtu } => {
+                    tracing::info!("{codec_id:04X}: media channel OPEN (sink SEID {seid}, media payload MTU {mtu})");
+                    let prepared = clip
+                        .expect("OPEN is only requested with a clip")
+                        .prepare(mtu)
+                        .map_err(|required| Msg::with("error.l2hc_probe_clip_mtu", &[&mtu, &required]))?;
+                    if stopped() {
+                        return Ok(Msg::new("status.ready"));
+                    }
+                    if !host.start_stream() {
+                        return Err(Msg::with("error.l2hc_probe_start", &[&seid]));
+                    }
+                    tracing::info!(
+                        "{codec_id:04X}: START accepted; sending experimental clip in the existing 0x4C35 encoder format"
+                    );
+                    inner.notify(StreamState::Connecting, Msg::new("status.l2hc_probe_clip_sending"));
+                    crate::l2hc_test::send(inner, &host, prepared)
+                }
+                Rejected(seid) => Err(Msg::with(
+                    if v2 { "status.huawei_4c37_rejected" } else { "status.huawei_4c36_rejected" },
+                    &[&seid],
+                )),
+                OpenFailed(seid) => Err(Msg::with("error.l2hc_probe_config", &[&seid])),
+                NotAdvertised => {
+                    Err(Msg::new(if v2 { "status.huawei_4c37_absent" } else { "status.huawei_4c36_absent" }))
+                }
+                NoMatchingCandidate => Err(Msg::new("status.huawei_4c36_mismatch")),
+                other => {
+                    tracing::warn!("{codec_id:04X} probe: {other:?}");
+                    Err(Msg::with(
+                        if v2 { "status.huawei_4c37_inconclusive" } else { "status.huawei_4c36_inconclusive" },
+                        &[&format!("{other:?}")],
+                    ))
+                }
+            }
+        })();
+        if (v2 || clip.is_some()) && !req.l2hc_4c36_no_echo {
+            host.end_huawei_echo_probe();
+        }
+        host.disconnect();
+        return if stopped() {
+            inner.notify(StreamState::Idle, Msg::new("status.ready"))
+        } else {
+            match result {
+                Ok(msg) => inner.notify(StreamState::Idle, msg),
+                Err(msg) => inner.notify(StreamState::Error, msg),
+            }
+        };
+    }
+    if req.l2hc_echo_probe {
+        let result = host.connect_huawei_echo_probe(req.device, req.l2hc_echo_ack, false);
+        let _streamed = StreamedMark(inner, req.device);
+        host.disconnect();
+        if stopped() {
+            return inner.notify(StreamState::Idle, Msg::new("status.ready"));
+        }
+        return match result {
+            Ok(caps) if !caps.huawei_vendor_sinks.is_empty() => {
+                let sinks = caps
+                    .huawei_vendor_sinks
+                    .iter()
+                    .map(|sink| format!("0x{:04X} (SEID {}, data {:02X?})", sink.codec_id, sink.seid, sink.data))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                inner.notify(StreamState::Idle, Msg::with("status.l2hc_echo_found", &[&sinks]))
+            }
+            Ok(_) => inner.notify(StreamState::Idle, Msg::new("status.l2hc_echo_not_found")),
+            Err(f) => inner.notify(StreamState::Error, rom_or(&host, connect_error(Some(f)))),
+        };
+    }
+    let huawei_echo = LiveHuaweiEcho::default();
+    let connect = |h: &Arc<BtHost>| {
         let t = Instant::now();
-        let r = h.connect_retrying(req.device, &stopped, &mut |attempt, attempts| {
-            tracing::debug!("connect: retry {attempt}/{attempts} after {} ms", t.elapsed().as_millis());
-            inner.notify(StreamState::Connecting, Msg::with("status.connecting_retry", &[&attempt, &attempts]));
-        });
+        if l2hc_live {
+            huawei_echo.arm(h, req.device)?;
+        }
+        let r = h.connect_retrying(
+            req.device,
+            &stopped,
+            &mut |attempt, attempts| {
+                tracing::debug!("connect: retry {attempt}/{attempts} after {} ms", t.elapsed().as_millis());
+                inner.notify(StreamState::Connecting, Msg::with("status.connecting_retry", &[&attempt, &attempts]));
+            },
+            l2hc_live,
+        );
         match &r {
             Ok(_) => tracing::debug!("connect: {addr} connected in {} ms", t.elapsed().as_millis()),
             Err(f) => tracing::debug!(
@@ -2084,6 +2325,9 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
     };
     // However the session ends, the next one starts on a new stack
     let _streamed = StreamedMark(inner, req.device);
+    if l2hc_probe {
+        return run_l2hc_probe(inner, &host, &remote, req.l2hc_test_playback.as_ref());
+    }
     let connect_again = || {
         host.disconnect();
         for _ in 0..10 {
@@ -2221,13 +2465,20 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
     if let Some(k) = blocked {
         tracing::info!("codec: {} is used only in developer mode", k.name());
     }
-    let forced = req.codec.filter(|&k| blocked.is_none() && req.codec_forced && k.available() && !remote.has(k));
+    let forced =
+        req.codec.filter(|&k| !l2hc && blocked.is_none() && req.codec_forced && k.available() && !remote.has(k));
     let fallback = req.codec_fallback && (!req.codec_forced || blocked.is_some());
     remote = as_asked(remote, forced, None);
     if !req.auto_order.is_default() {
         tracing::info!("codec: the device's order set by the user: {}", req.auto_order.names());
     }
-    let chosen = caps::choose_in(&remote, req.codec, fallback, &req.auto_order);
+    let chosen = if l2hc {
+        // Manual only: 4C37 may be tried on a discovered 4C36 endpoint.
+        // A refusal never replaces it with another codec.
+        Ok(caps::Choice { kind: CodecKind::L2hc, replaced: None })
+    } else {
+        caps::choose_in(&remote, req.codec, fallback, &req.auto_order)
+    };
     let choice = match developer_reason(chosen, blocked) {
         Ok(c) => c,
         Err(why) => {
@@ -2375,7 +2626,7 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
     };
     let format = source_format(&opened, preferred);
     let mask = source_mask(&opened);
-    let channels = (format.channels as u32).min(2);
+    let channels = if l2hc { codec::l2hc::CHANNELS } else { (format.channels as u32).min(2) };
     tracing::info!(
         "capture: {} Hz, {} channel(s), {:?} -> {channels} channel(s)",
         format.sample_rate,
@@ -2389,6 +2640,7 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
     let source_16bit = req.bit_depth.is_none() && mix.is_some_and(|m| m.bits <= 16);
     let bits: u8 = match (kind, req.bit_depth) {
         (CodecKind::AptxAdaptive, _) => 24,
+        (CodecKind::L2hc, _) => codec::l2hc::BITS,
         (CodecKind::Ssc, depth) => remote.ssc_bits(format.sample_rate, depth == Some(16) || source_16bit),
         (_, Some(16)) => 16,
         // Matching a 16-bit source (developer mode)
@@ -2490,7 +2742,16 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
             }
             // What the user chose beyond what the device lists: say so, and
             // how to get sound back (issue #86)
-            let msg = if forced.is_some() || taken {
+            let msg = if let ConfigFailure::Build(caps::ConfigError::L2hc(why)) = e {
+                match why {
+                    codec::l2hc::ProbeError::NoFreeSink => Msg::new("error.l2hc_live_no_sink"),
+                    codec::l2hc::ProbeError::ProfileNotListed => {
+                        Msg::with("error.l2hc_probe_profile", &[&codec::l2hc::Profile::Kbps960.kbps()])
+                    }
+                }
+            } else if l2hc && matches!(e, ConfigFailure::Host(ConfigureError::Refused)) {
+                Msg::codec_stop("error.codec_unsupported_refused", kind, CodecStopKind::Unsupported)
+            } else if forced.is_some() || taken {
                 Msg::codec_stop("error.codec_unsupported_refused", kind, CodecStopKind::Unsupported)
             } else if unlisted.is_some() {
                 Msg::codec_stop("error.codec_unlisted_refused", kind, CodecStopKind::SettingsUnsupported)
@@ -2508,6 +2769,10 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
         }
     };
     let kind = kind;
+    if l2hc_live && let Err(required) = l2hc_profile.chunk_bytes(mtu.into()) {
+        host.disconnect();
+        return inner.notify(StreamState::Error, Msg::with("error.l2hc_live_mtu", &[&l2hc_profile.kbps(), &required]));
+    }
     // Whether "Show only options it supports" on or off sets up this very
     // stream: then turning it gives no reconnect (issue #86)
     let keeps = |on: bool| {
@@ -2572,6 +2837,8 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
         };
     }
 
+    let mut stream_started = Instant::now();
+    let mut l2hc_early_loss = L2hcEarlyLoss::default();
     tracing::debug!("stream: started {} ms after the request", session_start.elapsed().as_millis());
     // Asked for though not listed: taken as listed from now on (Home's list,
     // Auto) once it has played for a while, not on START
@@ -3010,6 +3277,12 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
             lost_for_good = true;
             break;
         }
+        // Measure before waiting to distinguish a peer power-off from A2DP
+        // being closed with the ACL still up.
+        let stream_age = stream_started.elapsed();
+        if !matches!(check, LinkCheck::Fine | LinkCheck::Reconnect) {
+            l2hc_early_loss = L2hcEarlyLoss::default();
+        }
         // Headphones turned back on: connecting to them is no failure
         let mut back_on = false;
         let mut restart_why = match check {
@@ -3018,6 +3291,7 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
                 // As Windows and Android: the headphones went off, nothing
                 // to retry; when they are back on they connect to the PC
                 // and the stream resumes
+                l2hc_early_loss = L2hcEarlyLoss::default();
                 tracing::info!("the headphones were turned off or disconnected themselves");
                 inner.notify(StreamState::Idle, Msg::new("status.device_off"));
                 // Windows plays through the device before (its speakers)
@@ -3036,6 +3310,29 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
                 None
             }
             LinkCheck::Reconnect => {
+                if stopped() {
+                    break;
+                }
+                if l2hc_live {
+                    if inner.power.suspending() || inner.power.stale() || host.stalled() {
+                        l2hc_early_loss = L2hcEarlyLoss::default();
+                    } else {
+                        let stop_retrying = l2hc_early_loss.record(stream_age);
+                        if l2hc_early_loss.consecutive > 0 {
+                            tracing::warn!(
+                                "L2HC 0x4C37: lost stream after {} ms (early loss {}/{})",
+                                stream_age.as_millis(),
+                                l2hc_early_loss.consecutive,
+                                L2hcEarlyLoss::LIMIT,
+                            );
+                        }
+                        if stop_retrying {
+                            inner.notify(StreamState::Error, Msg::new("error.l2hc_early_loss"));
+                            lost_for_good = true;
+                            break;
+                        }
+                    }
+                }
                 tracing::warn!("connection lost, reconnecting");
                 None
             }
@@ -3149,7 +3446,12 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
             // and configure in full
             let t = Instant::now();
             let result = if fresh_stack {
-                match host.connect(req.device) {
+                let discovery = if l2hc_live {
+                    huawei_echo.arm(&host, req.device).and_then(|()| host.connect_fresh(req.device))
+                } else {
+                    host.connect(req.device)
+                };
+                match discovery {
                     Ok(caps) => host.configure_and_start(caps, &config, &rebuild),
                     Err(f) => {
                         tracing::debug!("reconnect: connect on the new stack failed: {f:?}");
@@ -3167,6 +3469,7 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
             );
             match result {
                 Ok(r) => {
+                    stream_started = Instant::now();
                     tracing::info!("reconnected on attempt {attempt}");
                     tracing::debug!(
                         "reconnect: back after {} ms, config {:?}",
@@ -3378,6 +3681,17 @@ mod tests {
         assert!(!sbc_abr(&req("ldac", true), CodecKind::Sbc));
         assert!(!sbc_abr(&req("sbcxq", true), CodecKind::Sbc));
         assert!(!sbc_abr(&req("faststream", true), CodecKind::FastStream));
+    }
+
+    #[test]
+    fn l2hc_early_losses_stop_after_one_retry_but_stable_playback_resets_them() {
+        let mut loss = L2hcEarlyLoss::default();
+        let early = Duration::from_millis(500);
+        assert!(!loss.record(early));
+        assert!(!loss.record(L2hcEarlyLoss::WINDOW));
+        assert!(!loss.record(early));
+        assert!(loss.record(early));
+        assert!(!L2hcEarlyLoss::default().record(early));
     }
 
     #[test]

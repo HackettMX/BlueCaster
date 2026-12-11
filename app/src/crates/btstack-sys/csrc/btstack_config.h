@@ -129,9 +129,11 @@
  * codec BlueCaster decodes: SBC, AAC, aptX, aptX HD, aptX LL, FastStream, Opus, Opus 05, SSC.
  * More headphones (developer mode): another 12 source endpoints for each further headphone
  * (bt-host outputs.rs, at most 3), created at its first use and listed only while it uses one.
- * 21 + 3 * 12 = 57 SEIDs, within AVDTP's 62.
+ * Three more source slots are for the legacy L2HC probe, Huawei diagnostic
+ * probes, and the live 0x4C37 compatibility stream.
+ * 21 + 3 * 12 + 3 = 60 SEIDs, within AVDTP's 62.
  * The pool is static: an endpoint beyond this count fails to register. */
-#define MAX_NR_AVDTP_STREAM_ENDPOINTS  57
+#define MAX_NR_AVDTP_STREAM_ENDPOINTS  60
 /* AVDTP connections: a stream to headphones; beside it, the A2DP sink tool's
  * from a phone (developer mode); and up to 3 further headphones (developer
  * mode), each opened by BlueCaster. Without the tool a device can open an

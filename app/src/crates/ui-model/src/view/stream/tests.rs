@@ -37,6 +37,12 @@ fn quality(level: u8, status: QualityStatus, pc_busy: bool, causes: Vec<QualityC
     Some(LinkQuality { level, status, pc_busy, causes })
 }
 
+#[test]
+fn l2hc_probe_displays_signaling_failure_in_the_status_line() {
+    let msg = Msg::new("error.l2hc_probe_no_sink");
+    assert_eq!(status_text(StreamState::Error, &msg, None), tm(Some(&msg)));
+}
+
 // ---- link quality ----
 
 #[test]

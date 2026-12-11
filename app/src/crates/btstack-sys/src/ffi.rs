@@ -116,6 +116,8 @@ unsafe extern "C" {
         info_len: u8,
     ) -> u8;
 
+    pub fn bluecaster_probe_config_other(cid: u16, local: u8, remote: u8, info: *const u8, len: u8) -> u8;
+
     // ---- shim.c: state queries, HCI commands ----
     pub fn bluecaster_acl_state(addr: *const u8, con_handle: *mut u16) -> c_int;
     pub fn bluecaster_cmd_create_connection_cancel(addr: *const u8) -> u8;
@@ -372,6 +374,7 @@ unsafe extern "C" {
     pub fn bluecaster_le_set_data_length(con_handle: u16, tx_octets: u8) -> u8;
     pub fn bluecaster_le_connection_interval(con_handle: u16) -> u16;
     pub fn l2cap_disconnect(local_cid: u16) -> u8;
+    pub fn bluecaster_huawei_echo_arm(addr: *const u8, allow_ack: bool);
     pub fn bluecaster_l2cap_create_channel(addr: *const u8, psm: u16, mtu: u16, out_cid: *mut u16) -> u8;
     pub fn bluecaster_l2cap_register_service(psm: u16, mtu: u16) -> u8;
     pub fn l2cap_unregister_service(psm: u16) -> u8;

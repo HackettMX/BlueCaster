@@ -758,6 +758,8 @@ pub(crate) struct Inner {
     /// The developer CLI's --headset-mic-toggle: stacks offer HFP audio
     /// from the start, for headset mode switched on later
     voice_offered: AtomicBool,
+    /// Whether the host opens HFP for battery reports, independent of voice.
+    hfp_battery: AtomicBool,
     /// The session asks for headset mode (its request's `headset_mic` is
     /// On or Auto): stacks offer HFP audio
     voice_wanted: AtomicBool,
@@ -1251,7 +1253,7 @@ impl Inner {
             imported_bonds_file: Some(crate::paths::windows_le_keys_file(&self.opts.config_dir)),
         });
         c.asha = asha_on;
-        c.battery = true;
+        c.battery = self.hfp_battery.load(Ordering::Acquire);
         // Keyboards and mice (experimental, developer mode; issue #413)
         c.hid = self.hid_config();
         // Headset microphone: the session's request, or the developer
@@ -2060,6 +2062,7 @@ impl Service {
             reload: AtomicBool::new(false),
             le_cli: Mutex::new(None),
             voice_offered: AtomicBool::new(false),
+            hfp_battery: AtomicBool::new(true),
             voice_wanted: AtomicBool::new(false),
             voice_change: Mutex::new(None),
             voice_events: Mutex::new(Vec::new()),
@@ -2243,6 +2246,12 @@ impl Service {
     /// --headset-mic-toggle; before the first stack starts)
     pub fn set_voice_offered(&self, on: bool) {
         self.inner.voice_offered.store(on, Ordering::Release);
+    }
+
+    /// Disable battery-only HFP for a diagnostic run. Set before starting
+    /// the stack; an explicit headset microphone request can still use HFP.
+    pub fn disable_hfp_battery(&self) {
+        self.inner.hfp_battery.store(false, Ordering::Release);
     }
 
     /// LE Audio (experimental) for every stack this service starts, whatever
@@ -3460,6 +3469,19 @@ mod tests {
         };
         let (tx, _rx) = std::sync::mpsc::channel();
         Service::new(opts, tx)
+    }
+
+    #[test]
+    fn disabling_hfp_battery_keeps_explicit_voice_available() {
+        let s = service();
+        let host_config = || s.inner.host_config(false, false, false);
+        assert!(host_config().battery);
+        s.disable_hfp_battery();
+        assert!(!host_config().battery);
+        assert!(!host_config().voice);
+        s.set_voice_offered(true);
+        assert!(!host_config().battery);
+        assert!(host_config().voice);
     }
 
     #[test]

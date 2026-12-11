@@ -597,6 +597,28 @@ pub enum ConfigureError {
     NoAnswer,
 }
 
+/// Baseline configuration copied from the FreeClip 2's 0x4C36 capability.
+/// Its bytes do not identify a known encoder profile or media format.
+const HUAWEI_4C36_CANDIDATE: [u8; 10] = [0x7d, 2, 0, 0, 0x36, 0x4c, 1, 4, 1, 0xf0];
+
+/// CodecInjector PR #2's 48 kHz configuration observed in a working FreeClip 2 stream.
+/// AVDTP adds the media type and vendor codec type outside these ten bytes.
+
+/// Result of the single configuration / optional OPEN attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HuaweiCodecProbe {
+    NotAdvertised,
+    NoMatchingCandidate,
+    Accepted(u8),
+    Opened { seid: u8, mtu: u16 },
+    OpenFailed(u8),
+    Rejected(u8),
+    LocalFailure(Option<u8>),
+    NoAnswer,
+    LinkLost,
+    Cancelled,
+}
+
 /// A stream set up again by [`BtHost::reconnect`]
 #[derive(Debug, Clone)]
 pub struct Reconnected {
@@ -1554,6 +1576,119 @@ impl BtHost {
 
     /// Connects A2DP signaling to `addr` and discovers its codecs
     pub fn connect(&self, addr: [u8; 6]) -> Result<RemoteCaps, ConnectFailure> {
+        self.connect_inner(addr, false)
+    }
+
+    /// Discover again on a fresh AVDTP signaling channel, without adopting a
+    /// prior incoming session or arming any vendor handshake.
+    pub fn connect_fresh(&self, addr: [u8; 6]) -> Result<RemoteCaps, ConnectFailure> {
+        self.connect_inner(addr, true)
+    }
+
+    /// Discover on a fresh signaling connection, with Hiecho armed for this peer only.
+    /// Playback experiments keep it armed for late requests; their caller must
+    /// call `end_huawei_echo_probe` when finished. Failed discovery always disarms.
+    pub fn connect_huawei_echo_probe(
+        &self,
+        addr: [u8; 6],
+        allow_ack: bool,
+        keep_armed: bool,
+    ) -> Result<RemoteCaps, ConnectFailure> {
+        self.arm_huawei_echo(addr, allow_ack)?;
+        let result = self.connect_fresh(addr);
+        if !keep_armed || result.is_err() {
+            self.end_huawei_echo_probe();
+        }
+        result
+    }
+
+    /// Arm the known Hiecho handshake for this encrypted peer only.
+    pub fn arm_huawei_echo(&self, addr: [u8; 6], allow_ack: bool) -> Result<(), ConnectFailure> {
+        if self.call(JOB_TIMEOUT, move |_, stack| stack.huawei_echo_probe(Some(&addr), allow_ack)).is_none() {
+            self.post(|_, stack| stack.huawei_echo_probe(None, false));
+            self.set_failure(ConnectFailure::Stalled);
+            return Err(ConnectFailure::Stalled);
+        }
+        Ok(())
+    }
+
+    pub fn end_huawei_echo_probe(&self) {
+        if self.call(JOB_TIMEOUT, |_, stack| stack.huawei_echo_probe(None, false)).is_none() {
+            self.post(|_, stack| stack.huawei_echo_probe(None, false));
+        }
+    }
+
+    /// One SET_CONFIGURATION on the advertised 4C36 SEP. With `open`, wait for
+    /// the media channel too, but leave START and cleanup to the caller.
+    pub fn probe_huawei_4c36(&self, caps: &RemoteCaps, open: bool, tail_zero: bool) -> HuaweiCodecProbe {
+        use HuaweiCodecProbe::*;
+        let mut sinks = caps.huawei_vendor_sinks.iter().filter(|sink| sink.codec_id == 0x4c36).peekable();
+        if sinks.peek().is_none() {
+            return NotAdvertised;
+        }
+        let Some(sink) = sinks.find(|sink| sink.data == HUAWEI_4C36_CANDIDATE[6..]) else {
+            return NoMatchingCandidate;
+        };
+        let mut info = HUAWEI_4C36_CANDIDATE;
+        if tail_zero {
+            info[9] = 0;
+        }
+        self.probe_huawei_config(sink.seid, open, info)
+    }
+
+    /// Send one 4C37 configuration; OPEN only if an explicit test clip is requested.
+    /// If not advertised, the CLI explicitly permits testing on a discovered 4C36
+    /// endpoint, never on an unrelated SBC/AAC SEP or with a guessed SEID.
+    pub fn probe_huawei_4c37(&self, caps: &RemoteCaps, open: bool) -> HuaweiCodecProbe {
+        let Some(sink) = caps.huawei_4c37_sink() else {
+            return HuaweiCodecProbe::NotAdvertised;
+        };
+        tracing::info!("4C37 probe: selected advertised 0x{:04X} sink SEID {}", sink.codec_id, sink.seid);
+        self.probe_huawei_config(sink.seid, open, codec::l2hc::COMPAT_CODEC_INFO)
+    }
+
+    fn probe_huawei_config(&self, seid: u8, open: bool, info: [u8; 10]) -> HuaweiCodecProbe {
+        use HuaweiCodecProbe::*;
+        if !self.shared.lock().connected {
+            return LinkLost;
+        }
+        self.shared.update(|s| {
+            s.huawei_config_done = None;
+            s.stream_done = None;
+        });
+        match self.call(JOB_TIMEOUT, move |app, stack| app.probe_huawei_config(stack, seid, open, info)) {
+            Some(0) => {}
+            status => return LocalFailure(status),
+        }
+        if open {
+            return match self.shared.wait(STREAM_TIMEOUT, true, |s| {
+                s.stream_done.is_some() || s.huawei_config_done == Some(false) || !s.connected
+            }) {
+                Wait::Done => {
+                    let s = self.shared.lock();
+                    match (s.connected, s.huawei_config_done, s.stream_done) {
+                        (_, Some(false), _) => Rejected(seid),
+                        (false, _, _) => LinkLost,
+                        (true, _, Some(true)) => Opened { seid, mtu: s.media_mtu },
+                        _ => OpenFailed(seid),
+                    }
+                }
+                Wait::TimedOut => NoAnswer,
+                Wait::Cancelled => Cancelled,
+            };
+        }
+        match self.shared.wait(Duration::from_secs(5), true, |s| s.huawei_config_done.is_some() || !s.connected) {
+            Wait::Done => match self.shared.lock().huawei_config_done {
+                Some(true) => Accepted(seid),
+                Some(false) => Rejected(seid),
+                None => LinkLost,
+            },
+            Wait::TimedOut => NoAnswer,
+            Wait::Cancelled => Cancelled,
+        }
+    }
+
+    fn connect_inner(&self, addr: [u8; 6], fresh_discovery: bool) -> Result<RemoteCaps, ConnectFailure> {
         if !self.hci_ready() {
             tracing::debug!("connect {}: HCI not ready", addr_str(&addr));
             return Err(ConnectFailure::Other);
@@ -1579,7 +1714,7 @@ impl BtHost {
             s.connect_done = None;
         });
         tracing::info!("connecting to {}", addr_str(&addr));
-        let adopted = self.caps_from_device(addr);
+        let adopted = if fresh_discovery { None } else { self.caps_from_device(addr) };
         self.shared.update(|s| {
             if adopted.is_none() {
                 s.remote_caps = Default::default();
@@ -1859,9 +1994,10 @@ impl BtHost {
         addr: [u8; 6],
         cancelled: &dyn Fn() -> bool,
         on_retry: &mut dyn FnMut(u32, u32),
+        fresh_discovery: bool,
     ) -> Result<RemoteCaps, ConnectFailure> {
         let mut dropped = None;
-        let result = self.connect_retrying_keys(addr, cancelled, on_retry, &mut dropped);
+        let result = self.connect_retrying_keys(addr, cancelled, on_retry, fresh_discovery, &mut dropped);
         if result.is_err()
             && let Some((key, key_type)) = dropped
         {
@@ -1895,6 +2031,7 @@ impl BtHost {
         addr: [u8; 6],
         cancelled: &dyn Fn() -> bool,
         on_retry: &mut dyn FnMut(u32, u32),
+        fresh_discovery: bool,
         dropped: &mut Option<([u8; 16], i32)>,
     ) -> Result<RemoteCaps, ConnectFailure> {
         let mut repaired = false;
@@ -1909,7 +2046,7 @@ impl BtHost {
             // A link already up: the one a codec switch kept, which the
             // device may still be closing
             let reused = self.shared.lock().acl_link_to(&addr).is_some();
-            let err = match self.connect(addr) {
+            let err = match self.connect_inner(addr, fresh_discovery) {
                 Ok(caps) => return Ok(caps),
                 Err(e) => e,
             };
@@ -2168,6 +2305,16 @@ impl BtHost {
     /// SET_CONFIGURATION and wait for the stream. Returns the media payload
     /// size to encode for.
     pub fn configure(&self, config: &Configuration) -> Result<u16, ConfigureError> {
+        self.configure_inner(config, true)
+    }
+
+    /// A one-shot negotiation diagnostic must not replace the stream that
+    /// automatic reconnect remembers.
+    pub fn configure_probe(&self, config: &Configuration) -> Result<u16, ConfigureError> {
+        self.configure_inner(config, false)
+    }
+
+    fn configure_inner(&self, config: &Configuration, remember: bool) -> Result<u16, ConfigureError> {
         if !self.shared.lock().connected {
             tracing::debug!("configure: not connected");
             return Err(ConfigureError::NotConnected);
@@ -2195,7 +2342,9 @@ impl BtHost {
         let caps = s.remote_caps.clone();
         drop(s);
         tracing::debug!("configure: stream established, media payload {mtu}");
-        self.remember_stream(config, caps);
+        if remember {
+            self.remember_stream(config, caps);
+        }
         Ok(mtu)
     }
 
@@ -2707,7 +2856,9 @@ impl BtHost {
             tracing::info!("reconnect aborted (cancel requested)");
             return Err(ReconnectError::Failed);
         }
-        match self.a2dp_from_device(addr) {
+        // 4C37 needs a source-initiated handshake and fresh Huawei SEP discovery.
+        let incoming = if config.kind == codec::CodecKind::L2hc { None } else { self.a2dp_from_device(addr) };
+        match incoming {
             Some(DeviceA2dp::Caps(remote)) => {
                 tracing::info!("{} connected A2DP itself, starting the stream on it", addr_str(&addr));
                 self.shared.update(|s| {

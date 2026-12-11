@@ -43,6 +43,12 @@ pub const MAX_OUTPUTS: usize = 3;
 const FIRST_SLOT: usize = 21;
 /// Endpoints of one set (codec::caps::local_endpoints, at most 12)
 const SLOTS_PER_OUTPUT: usize = 12;
+/// A separate primary-source SEP for the manual probe: no output loses a slot.
+pub(crate) const L2HC_PROBE_SLOT: usize = FIRST_SLOT + MAX_OUTPUTS * SLOTS_PER_OUTPUT;
+/// Separate diagnostic SEP: it never changes the 0x4C35 slot.
+pub(crate) const HUAWEI_CODEC_PROBE_SLOT: usize = L2HC_PROBE_SLOT + 1;
+/// The live compatibility SEP advertises the same 0x4C37 CIE it sends.
+pub(crate) const L2HC_LIVE_SLOT: usize = HUAWEI_CODEC_PROBE_SLOT + 1;
 const L2CAP_HEADER_SIZE: usize = 4;
 const AVDTP_SI_SET_CONFIGURATION: u8 = 0x03;
 const AVDTP_SI_START: u8 = 0x07;

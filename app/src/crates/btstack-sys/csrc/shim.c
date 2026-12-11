@@ -1236,6 +1236,15 @@ uint8_t bluecaster_set_config_other(uint16_t a2dp_cid, uint8_t local_seid, uint8
     return a2dp_source_set_config_other(a2dp_cid, local_seid, remote_seid, other_config_info, info_len);
 }
 
+/* The patched A2DP source must not auto-OPEN on accept for this CID. */
+void bluecaster_config_only_cid(uint16_t cid);
+uint8_t bluecaster_probe_config_other(uint16_t cid, uint8_t local, uint8_t remote, const uint8_t *info, uint8_t len) {
+    bluecaster_config_only_cid(cid);
+    uint8_t status = bluecaster_set_config_other(cid, local, remote, info, len);
+    if (status != ERROR_CODE_SUCCESS) bluecaster_config_only_cid(0);
+    return status;
+}
+
 /* ======================================================================== */
 /* Connection state queries                                                 */
 /* ======================================================================== */

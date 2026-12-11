@@ -117,6 +117,7 @@ pub(crate) const TARGET_FEATURES: u16 = AVRCP_FEATURE_MASK_CATEGORY_PLAYER_OR_RE
 /// before a firmware download (BTstack's btstack_chipset_realtek.c)
 /// AVDTP signal identifiers (AVDTP 8.5)
 const AVDTP_SI_SET_CONFIGURATION: u8 = 0x03;
+const AVDTP_SI_OPEN: u8 = 0x06;
 const AVDTP_SI_START: u8 = 0x07;
 const AVDTP_SI_SUSPEND: u8 = 0x09;
 
@@ -184,6 +185,11 @@ pub(crate) struct HostApp {
     pub streaming: bool,
     /// Codec of the configured stream (RTP or not)
     pub stream_codec: Option<CodecKind>,
+    /// One-shot 4C36 configuration, keyed to its signaling CID and local SEP.
+    huawei_config_probe: Option<(u16, u8)>,
+    huawei_probe_seid: Option<u8>,
+    l2hc_live_seid: Option<u8>,
+    l2hc_legacy_seid: Option<u8>,
     pub endpoints: HashMap<CodecKind, u8>,
     pub can_send_requested: bool,
     /// Stream timing (stats.timing): when the pending can-send request was
@@ -413,6 +419,10 @@ impl HostApp {
             outputs: Default::default(),
             streaming: false,
             stream_codec: None,
+            huawei_config_probe: None,
+            huawei_probe_seid: None,
+            l2hc_live_seid: None,
+            l2hc_legacy_seid: None,
             endpoints: HashMap::new(),
             can_send_requested: false,
             can_send_asked: None,
@@ -1069,7 +1079,80 @@ impl HostApp {
         }
     }
 
+    pub fn probe_huawei_config(&mut self, stack: &Stack, remote: u8, open: bool, info: [u8; 10]) -> u8 {
+        let cid = self.a2dp_cid;
+        if cid == 0
+            || self.streaming
+            || self.huawei_config_probe.is_some()
+            || self.stream_codec.is_some()
+            || !self.caps.huawei_vendor_sinks.iter().any(|sink| sink.seid == remote)
+        {
+            return ERROR_CODE_COMMAND_DISALLOWED;
+        }
+        let slot = crate::outputs::HUAWEI_CODEC_PROBE_SLOT;
+        let local = if let Some(local) = self.huawei_probe_seid {
+            if !stack.source_endpoint_listed(slot, true) {
+                return ERROR_CODE_COMMAND_DISALLOWED;
+            }
+            local
+        } else {
+            let Some(local) = stack.create_stream_endpoint(slot, codec::caps::CODEC_TYPE_VENDOR, &info, &info) else {
+                return ERROR_CODE_COMMAND_DISALLOWED;
+            };
+            self.huawei_probe_seid = Some(local);
+            local
+        };
+        self.huawei_config_probe = Some((cid, local));
+        let codec_id = u16::from_le_bytes([info[4], info[5]]);
+        tracing::info!("{codec_id:04X} probe: SEID {remote}, SET_CONFIGURATION candidate {info:02X?}, open={open}");
+        if open {
+            // BTstack sends OPEN only after the peer accepts SET_CONFIGURATION.
+            stack.a2dp_set_config_other(cid, local, remote, &info)
+        } else {
+            stack.a2dp_probe_config_other(cid, local, remote, &info)
+        }
+    }
+
+    fn note_huawei_config_probe(&self, p: &[u8], accepted: bool) {
+        if let (Some(cid), Some(local), Some(1), Some(AVDTP_SI_SET_CONFIGURATION)) =
+            (le16(p, 3), u8_at(p, 5), u8_at(p, 6), u8_at(p, 7))
+            && self.huawei_config_probe == Some((cid, local))
+        {
+            self.shared.update(|s| {
+                s.huawei_config_done.get_or_insert(accepted);
+            });
+        }
+    }
+
     pub fn set_config(&mut self, stack: &Stack, config: &Configuration) -> u8 {
+        if config.kind == CodecKind::L2hc {
+            use codec::l2hc::{COMPAT_CODEC_INFO, LOCAL_CAPS};
+            let ConfigRequest::Vendor(info) = &config.request else {
+                return ERROR_CODE_COMMAND_DISALLOWED;
+            };
+            let (slot, caps, local) = if *info == COMPAT_CODEC_INFO {
+                tracing::info!("L2HC: sending 0x4C37 SET_CONFIGURATION to SEID {} ({info:02X?})", config.remote_seid);
+                (crate::outputs::L2HC_LIVE_SLOT, &COMPAT_CODEC_INFO, &mut self.l2hc_live_seid)
+            } else if info.len() == LOCAL_CAPS.len() && info[..6] == LOCAL_CAPS[..6] {
+                (crate::outputs::L2HC_PROBE_SLOT, &LOCAL_CAPS, &mut self.l2hc_legacy_seid)
+            } else {
+                return ERROR_CODE_COMMAND_DISALLOWED;
+            };
+            let seid = if let Some(seid) = *local {
+                if !stack.source_endpoint_listed(slot, true) {
+                    return ERROR_CODE_COMMAND_DISALLOWED;
+                }
+                seid
+            } else {
+                let Some(seid) = stack.create_stream_endpoint(slot, codec::caps::CODEC_TYPE_VENDOR, caps, info) else {
+                    tracing::warn!("L2HC: could not register its local SEP");
+                    return ERROR_CODE_COMMAND_DISALLOWED;
+                };
+                *local = Some(seid);
+                seid
+            };
+            self.endpoints.insert(config.kind, seid);
+        }
         let Some(&local) = self.endpoints.get(&codec::caps::endpoint_kind(config.kind)) else {
             tracing::debug!("set configuration: no local endpoint for {}", config.kind);
             return ERROR_CODE_COMMAND_DISALLOWED;
@@ -1507,7 +1590,14 @@ impl HostApp {
             // and BTstack takes no command until then: a link reading queued
             // at that moment (the piconet clock a source-timed stream waits
             // for, issue #671) goes out now.
-            HCI_EVENT_TRANSPORT_PACKET_SENT => self.send_link_reads(stack),
+            HCI_EVENT_TRANSPORT_PACKET_SENT => {
+                // BTstack can hand later fragments to the controller between
+                // media sends and completion events.
+                if self.streaming && self.stream_codec == Some(CodecKind::L2hc) {
+                    self.sample_controller_backlog(stack);
+                }
+                self.send_link_reads(stack);
+            }
             HCI_EVENT_COMMAND_STATUS => {
                 if let (Some(status), Some(opcode)) = (u8_at(p, 2), le16(p, 4))
                     && self.debug_command_sent == Some(opcode)
@@ -2233,6 +2323,9 @@ impl HostApp {
                 // Adaptive's 40 arrive cut to 30, which still hold all it uses
                 let Some(info) = p.get(11..).map(|rest| &rest[..len.min(rest.len())]) else { return };
                 tracing::debug!("SEID {seid} codec capability (header {:02X?}): {info:02X?}", p.get(3..11));
+                if info.starts_with(&[0x7d, 0x02, 0, 0, 0x37, 0x4c]) {
+                    tracing::info!("remote advertises L2HC 2.0 (SEID {seid}, {info:02X?}); no playback support");
+                }
                 match self.caps.add_vendor(seid, info) {
                     VendorCapability::Taken(kind) => {
                         // A source-timed stream (the profile's choice, made
@@ -2364,6 +2457,7 @@ impl HostApp {
                 tracing::debug!("capabilities of SEID {:?} done", u8_at(p, 5));
             }
             Some(A2DP_SUBEVENT_COMMAND_ACCEPTED) => {
+                self.note_huawei_config_probe(p, true);
                 tracing::debug!(
                     "A2DP command accepted (cid 0x{:04X}, local SEID {:?}, initiator {:?}, signal {:02X?})",
                     le16(p, 3).unwrap_or(0),
@@ -2387,6 +2481,11 @@ impl HostApp {
                 self.shared.update(|s| s.stream_config = Some((local, info)));
             }
             Some(A2DP_SUBEVENT_STREAM_ESTABLISHED) => {
+                if let Some((cid, local)) = self.huawei_config_probe
+                    && (le16(p, 3) != Some(cid) || u8_at(p, 11) != Some(local))
+                {
+                    return;
+                }
                 let status = u8_at(p, 13).unwrap_or(0xFF);
                 tracing::debug!(
                     "stream established event: cid 0x{:04X}, local SEID {:?}, remote SEID {:?}, status 0x{status:02X}",
@@ -2415,7 +2514,9 @@ impl HostApp {
                     s.media_mtu = mtu;
                     s.stream_done = Some(true);
                 });
-                self.connect_hfp(stack);
+                if self.huawei_config_probe.is_none() {
+                    self.connect_hfp(stack);
+                }
             }
             Some(A2DP_SUBEVENT_SIGNALING_DELAY_REPORTING_CAPABILITY) => {
                 tracing::debug!("remote SEID {} supports delay reporting", u8_at(p, 5).unwrap_or(0));
@@ -2429,6 +2530,11 @@ impl HostApp {
                 self.stats.set_sink_delay(Some(delay));
             }
             Some(A2DP_SUBEVENT_STREAM_STARTED) => {
+                if let Some((cid, local)) = self.huawei_config_probe
+                    && (le16(p, 3) != Some(cid) || u8_at(p, 5) != Some(local))
+                {
+                    return;
+                }
                 tracing::info!("streaming started");
                 self.media_acl = self.shared.lock().a2dp_con_handle;
                 self.sample_controller_backlog(stack);
@@ -2508,6 +2614,14 @@ impl HostApp {
                     return;
                 }
                 tracing::info!("signaling connection released (cid 0x{cid:04x})");
+                if self.huawei_config_probe.is_some_and(|(probe_cid, _)| probe_cid == cid) {
+                    self.huawei_config_probe = None;
+                    stack.source_endpoint_listed(crate::outputs::HUAWEI_CODEC_PROBE_SLOT, false);
+                }
+                if self.stream_codec == Some(CodecKind::L2hc) {
+                    stack.source_endpoint_listed(crate::outputs::L2HC_PROBE_SLOT, false);
+                    stack.source_endpoint_listed(crate::outputs::L2HC_LIVE_SLOT, false);
+                }
                 self.a2dp_cid = 0;
                 self.stop_esco_watch(stack);
                 self.set_streaming(false);
@@ -2535,8 +2649,9 @@ impl HostApp {
                 let _ = self.events.send(HostEvent::ConnectionLost);
             }
             Some(A2DP_SUBEVENT_COMMAND_REJECTED) => {
+                self.note_huawei_config_probe(p, false);
                 // 12111: cid, local seid, is initiator, signal identifier.
-                // A rejected SET_CONFIGURATION / START of ours ends its wait
+                // A rejected SET_CONFIGURATION / OPEN / START ends its wait
                 // now instead of at the timeout (BTstack reports neither as
                 // a failed STREAM_ESTABLISHED / STREAM_STARTED).
                 let initiator = u8_at(p, 6).unwrap_or(0) != 0;
@@ -2554,9 +2669,13 @@ impl HostApp {
                     "A2DP command rejected (signal 0x{signal:02x}{})",
                     if initiator { "" } else { ", remote's" }
                 );
-                if initiator {
+                if initiator
+                    && self
+                        .huawei_config_probe
+                        .is_none_or(|(cid, local)| le16(p, 3) == Some(cid) && u8_at(p, 5) == Some(local))
+                {
                     match signal {
-                        AVDTP_SI_SET_CONFIGURATION => self.shared.update(|s| {
+                        AVDTP_SI_SET_CONFIGURATION | AVDTP_SI_OPEN => self.shared.update(|s| {
                             s.stream_done.get_or_insert(false);
                         }),
                         AVDTP_SI_START => self.shared.update(|s| {

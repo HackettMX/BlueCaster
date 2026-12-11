@@ -233,9 +233,13 @@ fn patched_a2dp(btstack: &Path) -> PathBuf {
         assert_eq!(source.matches(from).count(), 1, "a2dp.c patch: `{from}` not found once (BTstack changed?)");
         *source = source.replacen(from, to, 1);
     }
-    let mut source = std::fs::read_to_string(btstack.join("src/classic/a2dp.c")).unwrap();
+    let mut source = std::fs::read_to_string(btstack.join("src/classic/a2dp.c")).unwrap().replace("\r\n", "\n");
     // Built from OUT_DIR: the header next to it by its path under src/
-    replace_once(&mut source, "#include \"a2dp.h\"", "#include \"classic/a2dp.h\"");
+    replace_once(
+        &mut source,
+        "#include \"a2dp.h\"",
+        "#include \"classic/a2dp.h\"\nextern bool bluecaster_huawei_echo_start(hci_con_handle_t handle);",
+    );
     replace_once(&mut source, "#define AVDTP_MAX_SEP_NUM 10", "#define AVDTP_MAX_SEP_NUM 62");
     if !source.contains("discovery limit reached") {
         let store = "a2dp_config_process_sep_discovery_seps[a2dp_config_process_sep_discovery_count++] = sep;";
@@ -270,6 +274,42 @@ fn patched_a2dp(btstack: &Path) -> PathBuf {
          !connection->a2dp_sink_config_process.outgoing_active)\n\
          \x20                   && (connection->a2dp_source_config_process.outgoing_active || \
          !bluecaster_sink_tool_on())){ /* BlueCaster */",
+    );
+    replace_once(
+        &mut source,
+        "    if (config_process->outgoing_active){\n        log_info(\"discover seps\");",
+        "    /* Give the opt-in Echo exchange a head start before DISCOVER. */\n\
+         \x20   if (role == AVDTP_ROLE_SOURCE && bluecaster_huawei_echo_start(connection->con_handle)){\n\
+         \x20       a2dp_config_process_timer_start(connection->avdtp_cid);\n\
+         \x20       return;\n\
+         \x20   }\n\
+         \x20   if (config_process->outgoing_active){\n        log_info(\"discover seps\");",
+    );
+    // The normal source automatically opens on SET_CONFIGURATION accept.
+    // A one-shot diagnostic instead reports the accept and keeps signaling only.
+    replace_once(
+        &mut source,
+        "void a2dp_init(void) {",
+        "static uint16_t bc_config_only_cid;\n\
+         void bluecaster_config_only_cid(uint16_t cid){ bc_config_only_cid = cid; }\n\n\
+         void a2dp_init(void) {",
+    );
+    replace_once(&mut source, "void a2dp_deinit(void){", "void a2dp_deinit(void){\n    bc_config_only_cid = 0;");
+    replace_once(
+        &mut source,
+        "                    log_info(\"A2DP open stream ... local seid",
+        "                    if (role == AVDTP_ROLE_SOURCE && cid == bc_config_only_cid){\n\
+         \x20                       config_process->state = A2DP_CONFIGURED;\n\
+         \x20                       a2dp_replace_subevent_id_and_emit_for_role(role, packet, size, A2DP_SUBEVENT_COMMAND_ACCEPTED);\n\
+         \x20                       break;\n\
+         \x20                   }\n\
+         \x20                   log_info(\"A2DP open stream ... local seid",
+    );
+    replace_once(
+        &mut source,
+        "            // connect/release are passed on to app",
+        "            if (role == AVDTP_ROLE_SOURCE && cid == bc_config_only_cid) bc_config_only_cid = 0;\n\n\
+         \x20           // connect/release are passed on to app",
     );
     let path = PathBuf::from(env::var("OUT_DIR").unwrap()).join("a2dp.c");
     std::fs::write(&path, source).unwrap();
@@ -688,6 +728,48 @@ fn patched_l2cap(btstack: &Path) -> PathBuf {
          \tlog_info(\"create channel addr",
     );
     patch_l2cap_media_flush(&mut source);
+    // BR/EDR signaling only. Unarmed links keep BTstack's usual Echo path.
+    replace_once(
+        &mut source,
+        FILE,
+        "// assumption - only on Classic connections\n// cannot be used for L2CAP ERTM\nuint8_t l2cap_send_prepared",
+        "#include \"huawei_echo.inc\"\n\n// assumption - only on Classic connections\n\
+         // cannot be used for L2CAP ERTM\nuint8_t l2cap_send_prepared",
+    );
+    replace_once(
+        &mut source,
+        FILE,
+        "    bool done = l2ap_run_information_requests();",
+        "    bc_echo_run();\n    bool done = l2ap_run_information_requests();",
+    );
+    replace_once(
+        &mut source,
+        FILE,
+        "    // general commands without an assigned channel",
+        "    if ((code == ECHO_REQUEST || code == ECHO_RESPONSE) &&\n\
+         \x20       bc_echo_receive(handle, code, sig_id, command + L2CAP_SIGNALING_COMMAND_DATA_OFFSET, cmd_len)) return;\n\n\
+         \x20   // general commands without an assigned channel",
+    );
+    replace_once(
+        &mut source,
+        FILE,
+        "            l2cap_handle_disconnection_complete(handle);",
+        "#ifdef ENABLE_CLASSIC\n            bc_echo_disconnected(handle);\n#endif\n\
+         \x20           l2cap_handle_disconnection_complete(handle);",
+    );
+    replace_once(
+        &mut source,
+        FILE,
+        "static int l2cap_security_level_0_allowed_for_PSM(uint16_t psm);",
+        "static int l2cap_security_level_0_allowed_for_PSM(uint16_t psm);\n\
+         void bluecaster_huawei_echo_arm(const uint8_t *addr, bool allow_ack);",
+    );
+    replace_once(
+        &mut source,
+        FILE,
+        "    l2cap_require_security_level2_for_outgoing_sdp = 0;",
+        "    bluecaster_huawei_echo_arm(NULL, false);\n    l2cap_require_security_level2_for_outgoing_sdp = 0;",
+    );
     let path = PathBuf::from(env::var("OUT_DIR").unwrap()).join(FILE);
     std::fs::write(&path, source).unwrap();
     path

@@ -32,6 +32,7 @@ lhdcv5-sys = { path = "../lhdcv5-sys", optional = true }
 opus-sys = { path = "../opus-sys", optional = true }
 ssc-sys = { path = "../ssc-sys", optional = true }
 lc3-sys = { path = "../lc3-sys", optional = true }
+l2hc-sys = { path = "../l2hc-sys" }
 
 [dev-dependencies]
 btstack-sys = { workspace = true, features = ["sbc-reference"] }

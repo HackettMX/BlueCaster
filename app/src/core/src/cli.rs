@@ -43,6 +43,7 @@ macro_rules! out {
     }};
 }
 
+use bluecaster_core::l2hc_test::Clip;
 use bluecaster_core::{
     HeadsetMic, Service, ServiceEvent, ServiceOptions, SourceRequest, StreamRequest, StreamState, VolumeSync,
 };
@@ -64,6 +65,15 @@ Usage: bluecaster-core --cli [-d XX:XX:XX:XX:XX:XX] [options]
                         instance ID (USB\\VID_0BDA&PID_8771\\...), device path
                         (\\\\?\\usb#vid_0bda&pid_8771#...) or VID:PID (0bda:8771)
   -c <codec>           ldac, aptxhd, aptxll, aptx, aptxad, sbcxq, sbc, aac, lhdcv5, opus, opus05, ssc, faststream, auto (default)
+                       l2hc: fixed 960 kbps live (manual only; no fallback)
+  --l2hc-probe         with -c l2hc: one-shot AVDTP negotiation, no audio
+  --l2hc-echo-probe    with -d and -c l2hc: Hiecho and AVDTP discovery only
+  --l2hc-4c36-probe    with -d and -c l2hc: Hiecho and one 0x4C36 SET_CONFIGURATION; add --l2hc-frames to test playback
+  --l2hc-4c37-probe    with -d and -c l2hc: one 0x4C37 SET_CONFIGURATION (try the 0x4C36 sink if needed); add --l2hc-frames for a compatibility test
+  --l2hc-4c36-no-echo   experiment: use fresh AVDTP discovery without the private Hiecho handshake
+  --l2hc-4c36-tail-zero   experiment: transmit 00 instead of F0 as the last 0x4C36 config byte
+  --l2hc-echo-ack      enable generic Hiecho replies for either Hiecho probe
+  --l2hc-frames <path>  with -c l2hc: send a local 320/480/640/960 kbps test clip after negotiation
   -q <quality>          hq (default); sq, mq for LDAC and LHDC V5; mhq for LHDC V5; ll (low latency)
                         for aptX Adaptive (other codecs: hq, their highest bit rate)
   -a                    adaptive bit rate (LDAC, LHDC V5, aptX Adaptive; SBC / SBC XQ: bitpool)
@@ -264,6 +274,7 @@ More headphones (developer tool):
   --also-offset <ms>    play them this much later (-500 to 500)
 
 Development / testing:
+  --no-hfp-battery     skip battery-only HFP for this run (voice requests still use HFP)
   --hci-tcp <host:port> H4 over TCP to a virtual controller (tools/emu)
   --hci-capture <path>  HCI capture (.pklg) of the whole run: no audio, addresses,
                         device names, pairing keys or keyboard and mouse input
@@ -380,7 +391,16 @@ struct Args {
     script: Option<PathBuf>,
     allow_writes: bool,
     hci_tcp: Option<String>,
+    no_hfp_battery: bool,
     hci_capture: Option<PathBuf>,
+    l2hc_probe: bool,
+    l2hc_echo_probe: bool,
+    l2hc_4c36_probe: bool,
+    l2hc_4c37_probe: bool,
+    l2hc_4c36_no_echo: bool,
+    l2hc_4c36_tail_zero: bool,
+    l2hc_echo_ack: bool,
+    l2hc_clip: Option<PathBuf>,
     hci_capture_keep: bt_host::CaptureKeep,
     test_tone: bool,
     /// --test-tone-quad: the test tone in four channels
@@ -588,7 +608,16 @@ fn parse(args: &[String]) -> Result<Args, String> {
         script: None,
         allow_writes: false,
         hci_tcp: None,
+        no_hfp_battery: false,
         hci_capture: None,
+        l2hc_probe: false,
+        l2hc_echo_probe: false,
+        l2hc_4c36_probe: false,
+        l2hc_4c37_probe: false,
+        l2hc_4c36_no_echo: false,
+        l2hc_4c36_tail_zero: false,
+        l2hc_echo_ack: false,
+        l2hc_clip: None,
         hci_capture_keep: bt_host::CaptureKeep::default(),
         test_tone: false,
         test_tone_quad: false,
@@ -631,7 +660,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     None
                 } else {
                     Some(CodecKind::from_key(&c).ok_or_else(|| {
-                        format!("Unknown codec '{c}'. Use: ldac, aptxhd, aptxll, aptx, aptxad, sbcxq, sbc, aac, lhdcv5, opus, opus05, ssc, faststream, auto")
+                        format!("Unknown codec '{c}'. Use: ldac, aptxhd, aptxll, aptx, aptxad, sbcxq, sbc, aac, lhdcv5, opus, opus05, ssc, faststream, l2hc, auto")
                     })?)
                 };
             }
@@ -776,7 +805,21 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--sink-adapter" => a.sink_adapter = Some(value(&mut it, "--sink-adapter")?),
             "--sink-hci-tcp" => a.sink_hci_tcp = Some(value(&mut it, "--sink-hci-tcp")?),
             "--hci-tcp" => a.hci_tcp = Some(value(&mut it, "--hci-tcp")?),
+            "--no-hfp-battery" => a.no_hfp_battery = true,
             "--hci-capture" => a.hci_capture = Some(value(&mut it, "--hci-capture")?.into()),
+            "--l2hc-probe" => a.l2hc_probe = true,
+            "--l2hc-echo-probe" => a.l2hc_echo_probe = true,
+            "--l2hc-4c36-probe" => a.l2hc_4c36_probe = true,
+            "--l2hc-4c37-probe" => a.l2hc_4c37_probe = true,
+            "--l2hc-4c36-no-echo" => a.l2hc_4c36_no_echo = true,
+            "--l2hc-4c36-tail-zero" => a.l2hc_4c36_tail_zero = true,
+            "--l2hc-echo-ack" => a.l2hc_echo_ack = true,
+            "--l2hc-frames" => {
+                if a.l2hc_clip.is_some() {
+                    return Err("Use only one L2HC clip test option".into());
+                }
+                a.l2hc_clip = Some(value(&mut it, arg)?.into());
+            }
             "--hci-capture-keep" => {
                 a.hci_capture_keep = match value(&mut it, "--hci-capture-keep")?.as_str() {
                     "audio" => bt_host::CaptureKeep { audio: true, private: false },
@@ -936,6 +979,41 @@ fn parse(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown option {other}")),
         }
     }
+    if a.l2hc_probe && a.l2hc_clip.is_some() {
+        return Err("Use --l2hc-probe or a clip test, not both".into());
+    }
+    if a.l2hc_4c36_tail_zero && !a.l2hc_4c36_probe {
+        return Err("--l2hc-4c36-tail-zero requires --l2hc-4c36-probe".into());
+    }
+    if a.l2hc_4c36_no_echo && !a.l2hc_4c36_probe {
+        return Err("--l2hc-4c36-no-echo requires --l2hc-4c36-probe".into());
+    }
+    if a.l2hc_4c36_no_echo && a.l2hc_echo_ack {
+        return Err("--l2hc-4c36-no-echo cannot be combined with --l2hc-echo-ack".into());
+    }
+    let probes = [a.l2hc_echo_probe, a.l2hc_4c36_probe, a.l2hc_4c37_probe];
+    let vendor_probe = probes.contains(&true);
+    if a.l2hc_echo_ack && !vendor_probe {
+        return Err("--l2hc-echo-ack requires --l2hc-echo-probe, --l2hc-4c36-probe or --l2hc-4c37-probe".into());
+    }
+    if probes.into_iter().filter(|&p| p).count() > 1 {
+        return Err("Choose only one Huawei codec probe".into());
+    }
+    if vendor_probe && (a.l2hc_probe || a.sink || a.test_signal.is_some()) || a.l2hc_echo_probe && a.l2hc_clip.is_some()
+    {
+        return Err("Huawei codec probes cannot be combined with other codec, sink or audio tests".into());
+    }
+    if (a.l2hc_probe || vendor_probe || a.l2hc_clip.is_some())
+        && (a.codec != Some(CodecKind::L2hc)
+            || a.device.is_none()
+            || a.le.on
+            || !a.asha.aids.is_empty()
+            || !a.also.devices.is_empty()
+            || a.test_tone
+            || a.duration.is_some())
+    {
+        return Err("L2HC tests need -d and -c l2hc; no LE Audio, ASHA, --also, --test-tone or --duration".into());
+    }
     // Mono: one channel, not split or a matrix
     let layout = a.le.broadcast_layout.as_deref().and_then(bt_host::BroadcastLayout::parse);
     if a.le.broadcast_mono {
@@ -1017,6 +1095,13 @@ pub fn run(args: &[String]) -> i32 {
             return if e.is_empty() { 0 } else { 2 };
         }
     };
+    let l2hc_test_playback = match a.l2hc_clip.as_deref().map(Clip::read).transpose() {
+        Ok(clip) => clip,
+        Err(e) => {
+            eoutln!("Could not load L2HC test clip: {e}");
+            return 2;
+        }
+    };
     if a.list {
         // Windows' list only: no service, no adapter
         return match bt_paired::paired_devices() {
@@ -1077,6 +1162,9 @@ pub fn run(args: &[String]) -> i32 {
         },
         tx,
     ));
+    if a.no_hfp_battery {
+        service.disable_hfp_battery();
+    }
     // --sink-hci-tcp: the tool's own process on the emulator's second
     // virtual controller (also for sink.start over --ipc)
     service.set_sink_tcp(a.sink_hci_tcp.clone());
@@ -1359,6 +1447,14 @@ pub fn run(args: &[String]) -> i32 {
         device,
         device_name,
         codec: a.codec,
+        l2hc_probe_only: a.l2hc_probe,
+        l2hc_echo_probe: a.l2hc_echo_probe,
+        l2hc_4c36_probe: a.l2hc_4c36_probe,
+        l2hc_4c37_probe: a.l2hc_4c37_probe,
+        l2hc_4c36_no_echo: a.l2hc_4c36_no_echo,
+        l2hc_4c36_tail_zero: a.l2hc_4c36_tail_zero,
+        l2hc_echo_ack: a.l2hc_echo_ack,
+        l2hc_test_playback,
         codec_fallback: a.fallback,
         codec_forced: a.force_codec,
         unlisted_options: a.unlisted_options,
@@ -1630,6 +1726,19 @@ fn stream_session(
                     }
                     StreamState::Error => {
                         *code = 1;
+                        return false;
+                    }
+                    StreamState::Idle
+                        if matches!(
+                            msg.key,
+                            "status.l2hc_probe_passed"
+                                | "status.l2hc_probe_clip_sent"
+                                | "status.l2hc_echo_found"
+                                | "status.l2hc_echo_not_found"
+                                | "status.huawei_4c36_accepted"
+                                | "status.huawei_4c37_accepted"
+                        ) =>
+                    {
                         return false;
                     }
                     StreamState::Idle if a.wait_off && service.is_running() => {}
@@ -2968,6 +3077,68 @@ fn parse_eq(v: &str) -> Result<Vec<dsp::EqBand>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn battery_only_hfp_is_opt_out() {
+        assert!(!parse(&args("--cli")).unwrap().no_hfp_battery);
+        assert!(parse(&args("--cli --no-hfp-battery")).unwrap().no_hfp_battery);
+    }
+
+    #[test]
+    fn l2hc_frames_require_an_explicit_classic_l2hc_target() {
+        let base = "--cli -d 00:A2:D0:00:00:02 -c l2hc --l2hc-frames tone.l2hc";
+        assert_eq!(parse(&args(base)).unwrap().l2hc_clip, Some("tone.l2hc".into()));
+        assert!(parse(&args("--cli --l2hc-frames tone.l2hc")).is_err());
+        assert!(parse(&args(&base.replace("-c l2hc", "-c sbc"))).is_err());
+        assert!(parse(&args(&format!("{base} --le-audio"))).is_err());
+    }
+
+    #[test]
+    fn l2hc_echo_probe_requires_an_explicit_classic_target_without_playback() {
+        let base = "--cli -d 00:A2:D0:00:00:02 -c l2hc --l2hc-echo-probe";
+        let probe = parse(&args(base)).unwrap();
+        assert!(probe.l2hc_echo_probe);
+        assert!(!probe.l2hc_echo_ack);
+        assert!(parse(&args(&format!("{base} --l2hc-echo-ack"))).unwrap().l2hc_echo_ack);
+        assert!(parse(&args(&base.replace("--l2hc-echo-probe", "--l2hc-echo-ack"))).is_err());
+        assert!(parse(&args("--cli -c l2hc --l2hc-echo-probe")).is_err());
+        assert!(parse(&args(&base.replace("-c l2hc", "-c sbc"))).is_err());
+        for other in ["--l2hc-probe", "--l2hc-frames tone.l2hc", "--test-tone", "--le-audio", "--a2dp-sink"] {
+            assert!(parse(&args(&format!("{base} {other}"))).is_err(), "{other}");
+        }
+    }
+
+    #[test]
+    fn l2hc_4c36_probe_allows_only_explicit_clip_playback() {
+        let base = "--cli -d 00:A2:D0:00:00:02 -c l2hc --l2hc-4c36-probe";
+        let probe = parse(&args(&format!("{base} --l2hc-echo-ack"))).unwrap();
+        assert!(probe.l2hc_4c36_probe && probe.l2hc_echo_ack && !probe.l2hc_echo_probe);
+        assert!(parse(&args("--cli -c l2hc --l2hc-4c36-probe")).is_err());
+        assert!(parse(&args(&base.replace("-c l2hc", "-c sbc"))).is_err());
+        assert!(probe.l2hc_clip.is_none() && !probe.l2hc_4c36_tail_zero && !probe.l2hc_4c36_no_echo);
+        assert!(parse(&args("--cli -d 00:A2:D0:00:00:02 -c l2hc --l2hc-4c36-no-echo")).is_err());
+        assert!(parse(&args(&format!("{base} --l2hc-4c36-no-echo --l2hc-echo-ack"))).is_err());
+        assert!(parse(&args(&format!("{base} --l2hc-4c36-no-echo"))).unwrap().l2hc_4c36_no_echo);
+        assert!(parse(&args("--cli -d 00:A2:D0:00:00:02 -c l2hc --l2hc-4c36-tail-zero")).is_err());
+        assert!(parse(&args(&format!("{base} --l2hc-4c36-tail-zero"))).unwrap().l2hc_4c36_tail_zero);
+        let clip = parse(&args(&format!("{base} --l2hc-frames tone.l2hc"))).unwrap();
+        assert!(clip.l2hc_4c36_probe && clip.l2hc_clip == Some("tone.l2hc".into()));
+        for other in ["--l2hc-echo-probe", "--l2hc-probe", "--test-tone", "--le-audio", "--a2dp-sink"] {
+            assert!(parse(&args(&format!("{base} {other}"))).is_err(), "{other}");
+        }
+    }
+
+    #[test]
+    fn l2hc_4c37_audio_requires_an_explicit_clip() {
+        let base = "--cli -d 00:A2:D0:00:00:02 -c l2hc --l2hc-4c37-probe";
+        let probe = parse(&args(base)).unwrap();
+        assert!(probe.l2hc_4c37_probe && probe.l2hc_clip.is_none());
+        let playback = parse(&args(&format!("{base} --l2hc-frames tone.l2hc"))).unwrap();
+        assert!(playback.l2hc_4c37_probe && playback.l2hc_clip == Some("tone.l2hc".into()));
+        for other in ["--l2hc-4c36-probe", "--l2hc-echo-probe", "--test-tone", "--a2dp-sink"] {
+            assert!(parse(&args(&format!("{base} {other}"))).is_err(), "{other}");
+        }
+    }
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_string).collect()

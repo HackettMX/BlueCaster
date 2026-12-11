@@ -54,6 +54,7 @@ pub struct State {
     // ---- one-shot completions, cleared by the caller before each request ----
     pub connect_done: Option<bool>,
     pub stream_done: Option<bool>,
+    pub huawei_config_done: Option<bool>,
     pub start_done: Option<bool>,
     pub released: bool,
     pub acl_down: bool,

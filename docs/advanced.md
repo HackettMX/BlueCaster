@@ -67,6 +67,65 @@ The **Developer** screen is for testing devices and troubleshooting. Some of its
 
 All of these are off by default and take effect when the next stream starts. While any switch is on, a banner says so. **Turn all off** resets them.
 
+### Live L2HC {#l2hc-live}
+
+The encoder is built into BlueCaster. No separate checkout, codec DLL, or build-time environment variable is needed. See [encoder provenance and DSP notes](../app/src/crates/l2hc-sys/SOURCE.md).
+
+On **Codecs**, select the Classic device, disable **Auto-select**, choose **L2HC** and connect. Developer Mode is not required. If the card has not appeared yet, turn off the filter for supported codecs. Once a compatible Huawei endpoint has been seen, L2HC also appears in the device’s codec picker on Home. The CLI equivalent for live Windows loopback is `bluecaster-core --cli -d <address> -c l2hc`. Live A2DP uses the tested Huawei `0x4C37` compatibility configuration (`7D 02 00 00 37 4C 02 04 01 60`) and the peer-scoped Hiecho handshake. It prefers a discovered `0x4C37` sink, otherwise it tries `0x4C37` on a discovered `0x4C36` sink. No unrelated SEP or other codec is tried. The source is encoded as 48 kHz, 24-bit stereo by the existing encoder; this is not a native L2HC 4.0 implementation.
+
+The encoder uses unity input gain with no fixed headroom attenuation. It uses the first quantization setting that fits the exact frame budget; the extra fine gain search is not used. Near-full-scale signals can exceed the codec's spectral range and distort.
+
+The local encoder runs at a fixed 960 kbps: 1200 codec bytes per 10 ms. At the observed media MTU of 883, each frame is split into two 600-byte fragments with one L2HC header byte per packet. The minimum media MTU is 601; at 1201 or above the frame fits into a single packet. This is not a bitrate negotiated with the headset. If the stream drops within three seconds of START twice in a row, BlueCaster stops auto-reconnecting; connect manually to retry.
+
+### Huawei Hiecho discovery probe {#l2hc-echo-probe}
+
+`bluecaster-core --cli -d <address> -c l2hc --l2hc-echo-probe --hci-capture l2hc-echo.pklg`
+
+Exit the tray app first so the CLI can use the adapter. This opt-in probe starts a fresh Classic AVDTP signaling session, exchanges Hiecho / Echo1 over L2CAP, discovers the sink endpoints, then disconnects. It replies to the documented profile, service list and audio capability messages from [CodecInjector PR #2](https://github.com/wxxsfxyzm/CodecInjector/pull/2). It does not configure or play audio, change the headset's sound quality setting, or alter the live encoder. The probe reports each Huawei (`0x027D`) sink's codec ID, SEID and raw codec-specific bytes without enabling playback. CodecInjector reports `0x4C37` for L2HC 2.0, but a FreeClip 2 trace with BlueCaster reported `0x4C36` (`01 04 01 F0`) after Echo1. That endpoint is not treated as `0x4C37` or assigned a codec version. An absent endpoint is not proof that the headset lacks support; check the HCI capture for the Echo exchange and AVDTP discovery order.
+
+For an A/B comparison, repeat on a fresh link with `--l2hc-echo-ack` to send generic acknowledgments for other CRC-valid Huawei Echo commands. Without the flag, those commands use the normal L2CAP Echo handling. The flag requires `--l2hc-echo-probe` or `--l2hc-4c36-probe` and does not change the offered profile or enable audio.
+
+### Huawei 0x4C36 configuration-only probe
+
+`bluecaster-core --cli -d <address> -c l2hc --l2hc-4c36-probe --hci-capture l2hc-4c36.pklg`
+
+After Hiecho on a fresh connection, the probe sends exactly one `SET_CONFIGURATION` to a discovered Huawei `0x027D / 0x4C36` sink, only if its advertised codec-specific bytes match `01 04 01 F0` from the FreeClip 2 trace. These opaque capability bytes are an experimental configuration candidate, not a documented mode. The probe reports acceptance or rejection and disconnects without `OPEN`, `START`, media, or a fallback. Acceptance cannot establish playback support, codec version, or bit rate.
+
+Add `--l2hc-frames <path>` to continue on the same link: accepted configuration, then `OPEN`, then `START` if the media channel opens and the clip fits its MTU. This sends the existing 0x4C35 encoder format as an explicit compatibility experiment, not a 0x4C36 encoder or a 2.3 Mbps test. A successful host send still requires listening to confirm decoding. There is no codec fallback.
+
+Use `--l2hc-4c36-no-echo` for the same fresh AVDTP probe without the private Hiecho handshake; normal L2CAP Echo handling remains active. Use `--l2hc-4c36-tail-zero` to change only the last configuration byte from `F0` to `00`. Neither is a playback fix.
+
+**FreeClip 2 result:** The same 320 kbps left/right/both test clip played on both earbuds with the forced `0x4C35` configuration on SEID 2, but only one earbud played with `0x4C36` on SEID 18. Keeping Hiecho active through playback, changing `F0` to `00`, and skipping Hiecho did not restore both earbuds. In the no-Hiecho control, the peer still advertised `0x4C36` and accepted configuration, `OPEN`, and `START`. Both routes emitted 500 RTP packets with matching lengths, sequence numbers and timestamps. This comparison uses masked HCI captures and does not establish what the sink decoded or how it routed audio. Native `0x4C36` stereo remains unverified; continue with a known-good `0x4C36` trace or documented codec and media fields rather than increasing bitrate. The published [L2HC Bluetooth transport specification T/CAIACN 013-2024](https://www.ndls.org.cn/standard/detail/225a92968c8eb82953d9e3756f14fa8d) is a lead, not evidence that it describes this particular endpoint.
+
+### Huawei 0x4C37 compatibility probe
+
+`bluecaster-core --cli -d <address> -c l2hc --l2hc-4c37-probe --l2hc-echo-ack --hci-capture l2hc-4c37.pklg`
+
+The probe tries the 48 kHz / 24-bit configuration from [CodecInjector PR #2](https://github.com/wxxsfxyzm/CodecInjector/pull/2/files) (`7D 02 00 00 37 4C 02 04 01 60`). It prefers an advertised `0x4C37` sink; if none is advertised, it sends the same `0x4C37` configuration once to an advertised `0x4C36` sink. It does not retry with a different codec. Without `--l2hc-frames`, it disconnects after the configuration result without opening a media channel.
+
+**FreeClip 2 result:** The headset advertised `0x4C36` on SEID 18 but accepted the `0x4C37` configuration on that endpoint. With `--l2hc-frames` and the same 320 kbps test clip used above, it accepted `OPEN` and `START`, the host sent 500 RTP packets with no host-side drops, and the listener confirmed sound from both earbuds. A second run of the same clip confirmed channel separation by ear: left only, right only, then both. This verifies stereo playback on this experimental route at 320 kbps, not native `0x4C37` encoding. Test frames still come from the bundled `0x4C35` encoder. This probe does not establish support at other bitrates. Normal playback uses the same compatibility configuration, with live encoding.
+
+### L2HC negotiation probe {#l2hc-probe}
+
+For a signaling-only test, run `bluecaster-core --cli -d <address> -c l2hc --l2hc-probe --hci-capture l2hc.pklg`.
+
+The probe requests Huawei vendor `0x027D`, codec `0x4C35`, at 48 kHz, 24-bit, 320 kbps and 10 ms. If this codec isn't listed by the device, it tries a discovered free audio sink endpoint, preferring SBC's endpoint. It checks for acceptance of AVDTP Set Configuration, Open and Start, and then disconnects. There is **no fallback, encoder, audio, or measured bit rate**; acceptance only confirms that this device accepted the signaling. Select your previous codec or turn Auto-select back on to resume playback.
+
+#### Optional local playback test
+
+`-c l2hc --l2hc-frames <file>` is a separate CLI test: the clip header selects 320, 480, 640 or 960 kbps for negotiation. If the earbuds accept and the media payload limit is large enough, it sends the clip, then disconnects. There is no fallback to another rate or codec. This diagnostic does not use the built-in live encoder or capture system audio, and it does not change the headset's sound quality setting.
+
+With Python and GCC or Clang, generate a clip using the same bundled encoder. Exit the resident BlueCaster from the tray so the CLI can use the same adapter. Run these commands from the repository root on Windows (replace `AA:BB:CC:DD:EE:FF` with the earbud's Classic Bluetooth address):
+
+```powershell
+python tools/l2hc/make_test_clip.py target/debug/l2hc-320-test.clip
+.\target\debug\bluecaster-core.exe --cli -d AA:BB:CC:DD:EE:FF -c l2hc --l2hc-frames target/debug/l2hc-320-test.clip --hci-capture-keep audio --hci-capture target/debug/l2hc-320-test.pklg
+```
+
+Start with low volume. The clip lasts five seconds and contains three rising tones. Each 10 ms frame contains 400, 600, 800 or 1,200 codec bytes, respectively. Each RTP payload starts with a 1-byte L2HC header. At 960 kbps the test splits a frame evenly across two packets with the same RTP timestamp if the full frame does not fit. If even two packets are not enough, it refuses playback. To generate a higher-rate clip, pass `--bitrate 480`, `--bitrate 640` or `--bitrate 960` and use a different output filename. The host reports its sent frame count and detected drops; hearing the tones on the headset is the playback check. Neither passing the probe nor a successful send proves that the speaker decoded the clip.
+
+For an A/B test without battery-only HFP, add `--no-hfp-battery` to the command. This is per run, does not change saved settings, and does not disable an explicitly requested headset microphone.
+
 ### Vendors {#developer-vendors}
 
 Vendors sets whether BlueCaster uses earbuds' own protocols: Huawei for LDAC, OPPO for Hi-Res, AirPods for battery and noise control (see [Codecs](usage#codecs)).

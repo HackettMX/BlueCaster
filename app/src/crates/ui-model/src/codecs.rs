@@ -220,6 +220,7 @@ pub const CODECS: &[CodecSpec] = &[
         developer: true,
         ..BASE
     },
+    CodecSpec { id: "l2hc", label: "codec.l2hc", ..BASE },
     // Samsung Scalable / Seamless Codec, Galaxy Buds (issue #700; never
     // picked by Auto): 192 kbps at 44.1 / 48 kHz, 584 kbps at 96 kHz; ABR
     // steps down as a Galaxy phone does. 16-bit at 44.1 kHz, 24-bit at 96
@@ -378,6 +379,7 @@ pub fn codec_label_key(name: &str) -> &'static str {
         name.to_lowercase().chars().filter(|&c| !(crate::format::js_space(c) || c == '_' || c == '-')).collect();
     match n.as_str() {
         "auto" => "codec.auto",
+        "l2hc" => "codec.l2hc",
         "ldac" => "codec.ldac",
         "aptx" => "codec.aptx",
         "aptxhd" => "codec.aptx_hd",
@@ -497,7 +499,7 @@ pub fn auto_order<S: AsRef<str>>(keys: &[S]) -> Vec<&'static str> {
 /// The default order of a device's codec cards: AUTO_ORDER, with Opus 05
 /// beside Opus, then SSC and FastStream last (Auto and the fallback never
 /// take those three)
-pub const CARD_ORDER: [&str; 14] = [
+pub const CARD_ORDER: [&str; 15] = [
     "lhdcv5",
     "ldac",
     "aptxad",
@@ -512,6 +514,7 @@ pub const CARD_ORDER: [&str; 14] = [
     "sbc",
     "ssc",
     "faststream",
+    "l2hc",
 ];
 
 /// A device's codec cards in its order (the profile's codec_order, issue #86
@@ -1334,7 +1337,7 @@ mod tests {
         assert_eq!(offered_codecs(&CARD_ORDER, true), CARD_ORDER);
         assert_eq!(
             offered_codecs(&CARD_ORDER, false),
-            CARD_ORDER.into_iter().filter(|c| *c != "opus05").collect::<Vec<_>>()
+            CARD_ORDER.into_iter().filter(|c| !developer_only(c)).collect::<Vec<_>>()
         );
         // Unknown keys are not dropped
         assert_eq!(offered_codecs(&["sbc", "lc3"], false), ["sbc", "lc3"]);

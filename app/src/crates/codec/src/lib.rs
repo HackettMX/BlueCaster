@@ -18,6 +18,8 @@ pub mod abr;
 pub mod caps;
 pub mod dev;
 pub mod g722;
+pub mod l2hc;
+mod l2hc_encoder;
 pub mod sbc;
 
 #[cfg(feature = "aac")]
@@ -39,7 +41,7 @@ pub mod ssc;
 
 use std::fmt;
 
-/// The A2DP codecs BlueCaster can stream
+/// The A2DP codecs BlueCaster can stream or probe
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CodecKind {
     Sbc,
@@ -68,6 +70,8 @@ pub enum CodecKind {
     /// 16-bit, 48 kHz 24-bit, 96 kHz 24-bit, stereo. Only in developer mode
     /// and never Auto's choice: not verified with Galaxy Buds (issue #700)
     Ssc,
+    /// Huawei L2HC: fixed-rate, manual-only compatibility mode.
+    L2hc,
 }
 
 /// A device's codec order (its profile's `codec_order`, issue #86 round 8):
@@ -114,7 +118,7 @@ impl AutoOrder {
         let at = |k: CodecKind| self.0.iter().position(|&c| c == k).unwrap_or(0);
         match kind {
             CodecKind::Opus05 => at(CodecKind::Opus),
-            CodecKind::FastStream | CodecKind::Ssc => self.0.len(),
+            CodecKind::FastStream | CodecKind::Ssc | CodecKind::L2hc => self.0.len(),
             k => at(k),
         }
     }
@@ -126,7 +130,7 @@ impl AutoOrder {
 }
 
 impl CodecKind {
-    pub const ALL: [CodecKind; 13] = [
+    pub const ALL: [CodecKind; 14] = [
         CodecKind::Ldac,
         CodecKind::AptxHd,
         CodecKind::AptxLl,
@@ -140,6 +144,7 @@ impl CodecKind {
         CodecKind::FastStream,
         CodecKind::AptxAdaptive,
         CodecKind::Ssc,
+        CodecKind::L2hc,
     ];
 
     /// The choice of "Auto", highest sound quality first (issue #86): LHDC
@@ -189,6 +194,7 @@ impl CodecKind {
             CodecKind::FastStream => "FastStream",
             CodecKind::AptxAdaptive => "aptX Adaptive",
             CodecKind::Ssc => "SSC",
+            CodecKind::L2hc => "L2HC",
         }
     }
 
@@ -208,6 +214,7 @@ impl CodecKind {
             CodecKind::FastStream => "faststream",
             CodecKind::AptxAdaptive => "aptxad",
             CodecKind::Ssc => "ssc",
+            CodecKind::L2hc => "l2hc",
         }
     }
 
@@ -220,7 +227,12 @@ impl CodecKind {
     /// count, sequence), the others none
     pub fn media_header_len(self) -> usize {
         match self {
-            CodecKind::Sbc | CodecKind::SbcXq | CodecKind::Ldac | CodecKind::Opus | CodecKind::Opus05 => 1,
+            CodecKind::Sbc
+            | CodecKind::SbcXq
+            | CodecKind::Ldac
+            | CodecKind::Opus
+            | CodecKind::Opus05
+            | CodecKind::L2hc => 1,
             CodecKind::LhdcV5 => 2,
             _ => 0,
         }
@@ -261,7 +273,7 @@ impl CodecKind {
     /// Whether the encoder for this codec is built in
     pub fn available(self) -> bool {
         match self {
-            CodecKind::Sbc | CodecKind::SbcXq | CodecKind::FastStream => true,
+            CodecKind::Sbc | CodecKind::SbcXq | CodecKind::FastStream | CodecKind::L2hc => true,
             CodecKind::Aac => cfg!(feature = "aac"),
             CodecKind::Aptx | CodecKind::AptxHd | CodecKind::AptxLl => cfg!(feature = "aptx"),
             CodecKind::Ldac => cfg!(feature = "ldac"),
@@ -537,6 +549,9 @@ pub trait Encoder: Send {
         false
     }
 
+    /// Discard history across a stream reset, not a bitrate change.
+    fn reset(&mut self) {}
+
     /// Puts ABR back to where a stream starts (after a reconnect: what the
     /// old link's queue made it do says nothing about the new one)
     fn abr_reset(&mut self) {}
@@ -598,6 +613,7 @@ fn create_inner(kind: CodecKind, config: &EncoderConfig) -> Result<Box<dyn Encod
         CodecKind::AptxAdaptive => Ok(Box::new(aptx_adaptive::AptxAdaptiveEncoder::new(config)?)),
         #[cfg(feature = "ssc")]
         CodecKind::Ssc => Ok(Box::new(ssc::SscEncoder::new(config)?)),
+        CodecKind::L2hc => Ok(Box::new(l2hc_encoder::L2hcEncoder::new(config)?)),
         #[allow(unreachable_patterns)]
         _ => Err(EncoderError::NotAvailable(kind)),
     }

@@ -32,6 +32,7 @@ repository. The Rust crates are pinned in `Cargo.lock`.
 | LHDC-V5-Encoder (C port of the AOSP LHDC V5 encoder) | commit `3f9d198` | Apache-2.0; `src/lhdcv5_fft.c` BSD-3-Clause | The Android Open Source Project; Mark Borgerding (KISS FFT) | LHDC V5 audio encoding, §8 | `bluecaster-core.exe` |
 | libopus | 1.6.1 (tag `v1.6.1`, commit `22244de`) | BSD-3-Clause | Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon | Opus audio encoding, and decoding for the A2DP sink tool (developer mode; also in `bluecaster_decode`, §14), §16 | `bluecaster-core.exe` |
 | SSC encoder (samsung-ssc-encoder) | commit `94f1896` | BSD-3-Clause | William Ho; Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo (parts from libopus 1.1) | SSC (Samsung Scalable / Seamless Codec) audio encoding, developer mode only, and decoding for the A2DP sink tool (developer mode; also in `bluecaster_decode`, §14), §24 | `bluecaster-core.exe` |
+| L2HC-native-linux (adapted C encoder) | `d702e2d44f12` | MIT (upstream notice) | darakcheeff | Experimental L2HC encoding; [source and DSP table provenance](app/src/crates/l2hc-sys/SOURCE.md) | `bluecaster-core.exe` |
 | aptx-adaptive (AKS-Logic/aptx-adaptive-linux, vendored) | upstream commit `25099004b2d3` (2026-10-22), crate 0.1.0 | MIT | Prateek Mittal (AKS-Logic) | aptX Adaptive encoding (experimental), §19 | `bluecaster-core.exe` |
 | HFreebuds (protocol description, packet cutting and test vectors) | commit `dab1f7e` | MIT | N2K02 | Huawei earbuds' sound quality mode (`app/src/crates/core/src/vendor/huawei.rs`), §20 | `bluecaster-core.exe` |
 | LHDC-Switch (protocol use, packet cutting and test vector) | commit `b33a758` | MIT | LHDC Switch contributors | OPPO earbuds' Hi-Res mode (`app/src/crates/core/src/vendor/oppo.rs`), §21 | `bluecaster-core.exe` |
@@ -72,6 +73,7 @@ The installer (`BlueCaster-<version>-win64-setup.exe`) installs, and the portabl
 | `licenses/third-party/lhdcv5-enc-LICENSE.txt` | LHDC V5 encoder license (Apache-2.0 text, `extern/lhdcv5-enc/LICENSE`); its KISS FFT notice is in §8 of this document |
 | `licenses/third-party/opus-COPYING.txt` | libopus license (BSD-3-Clause, `extern/opus/COPYING`) |
 | `licenses/third-party/ssc-enc-LICENSE.txt` | SSC encoder license (BSD-3-Clause, with the notice of its parts from libopus 1.1; `extern/ssc-enc/LICENSE`) |
+| `licenses/third-party/L2HC-native-linux-LICENSE.txt` | MIT notice for the adapted L2HC encoder (`app/src/crates/l2hc-sys/LICENSE.upstream`) |
 | `licenses/third-party/aptx-adaptive-LICENSE.txt` | aptX Adaptive encoder MIT license (`app/src/crates/aptx-adaptive/LICENSE`) |
 | `licenses/third-party/fluentui-system-icons.txt` | Fluent UI System Icons MIT license (`app/src/ui/LICENSES/fluentui-system-icons.txt`) |
 | `licenses/third-party/lucide-LICENSE.txt` | Lucide ISC license, with the MIT license of the icons derived from Feather (`LICENSE-LUCIDE` of the `gpui-kit-assets` crate) |

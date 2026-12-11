@@ -54,6 +54,7 @@ pub struct Packetizer {
 pub fn max_raw(kind: CodecKind, mtu: u16, sample_rate: u32) -> usize {
     let mtu = mtu as usize;
     match kind {
+        CodecKind::L2hc => mtu.saturating_sub(1),
         CodecKind::Sbc | CodecKind::SbcXq | CodecKind::Ldac | CodecKind::Opus | CodecKind::Opus05 => mtu - 1,
         CodecKind::LhdcV5 => mtu - 2,
         // The encoder's RTP header and one codec packet
@@ -114,6 +115,9 @@ impl Packetizer {
     /// Adds one encoder output (`frames` codec frames whose first sample has
     /// RTP timestamp `timestamp`); returns the packets sent through `send`
     pub fn push(&mut self, data: &[u8], frames: u32, timestamp: u32, send: &mut dyn FnMut(&MediaPacket)) -> u32 {
+        if self.kind == CodecKind::L2hc {
+            return self.push_l2hc(data, frames, timestamp, send);
+        }
         let mut sent = 0;
         // SBC and LDAC count frames in 4 bits: a packet holds at most 15
         let count_full = self.header == 1 && self.frames + frames > 15;
@@ -139,6 +143,34 @@ impl Packetizer {
             sent += self.flush(send);
         }
         sent
+    }
+
+    fn push_l2hc(&mut self, data: &[u8], frames: u32, timestamp: u32, send: &mut dyn FnMut(&MediaPacket)) -> u32 {
+        let Some(packets) = self.l2hc_packets(data, frames, timestamp) else { return 0 };
+        let count = packets.len() as u32;
+        for packet in packets {
+            send(&packet);
+        }
+        count
+    }
+
+    pub(crate) fn l2hc_packets<'a>(
+        &self,
+        data: &'a [u8],
+        frames: u32,
+        timestamp: u32,
+    ) -> Option<impl ExactSizeIterator<Item = MediaPacket> + use<'a>> {
+        if frames != 1 {
+            return None;
+        }
+        let chunk = codec::l2hc::frame_chunk_bytes(data.len(), self.max_raw + self.header)?.ok()?;
+        Some(data.chunks(chunk).enumerate().map(move |(index, data)| {
+            let len = 1 + data.len();
+            let mut packet = MediaPacket { len: len as u16, timestamp, ..Default::default() };
+            packet.data[0] = u8::from(index == 0);
+            packet.data[1..len].copy_from_slice(data);
+            packet
+        }))
     }
 
     /// The end of an encode round: sends what is collected, except a
@@ -296,6 +328,29 @@ mod tests {
         }
         p.flush(&mut |pk| out.push(pk.payload()[0]));
         assert_eq!(out, vec![15, 5]);
+    }
+
+    #[test]
+    fn l2hc_960_frame_is_split_without_changing_its_timestamp_or_bytes() {
+        let mut p = Packetizer::new(CodecKind::L2hc, 883, 48000);
+        let frame: Vec<u8> = (0..1200).map(|i| i as u8).collect();
+        let mut out = Vec::new();
+        assert_eq!(
+            p.push(&frame, 1, 960, &mut |packet| {
+                out.push((packet.payload().to_vec(), packet.timestamp, packet.rtp));
+            }),
+            2
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0], ([vec![1], frame[..600].to_vec()].concat(), 960, true));
+        assert_eq!(out[1], ([vec![0], frame[600..].to_vec()].concat(), 960, true));
+    }
+
+    #[test]
+    fn l2hc_rejects_over_budget_and_wrong_frame_count() {
+        let p = Packetizer::new(CodecKind::L2hc, 883, 48000);
+        assert!(p.l2hc_packets(&[0; 1280], 1, 0).is_none());
+        assert!(p.l2hc_packets(&[0; 1200], 2, 0).is_none());
     }
 
     #[test]

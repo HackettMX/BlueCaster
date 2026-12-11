@@ -211,6 +211,7 @@ pub fn card_face(spec: &CardSpec, state: CardState, cx: &App) -> Div {
         .bg(if state.selected { p.surface_2 } else { p.surface })
         // Room for the settings button in the corner
         .child(div().pr(px(28.)).font_weight(FontWeight::SEMIBOLD).child(spec.name.clone()))
+        .when(spec.id == "l2hc", |d| d.child(div().text_color(p.text_2).child(t("ui.codecs.l2hc_summary"))))
         .when(state.support.is_some() || state.hidden, |d| {
             d.child(
                 div()
@@ -552,6 +553,14 @@ fn field_control<T: Clone + PartialEq + 'static>(
 impl Render for CodecSettings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(input) = (self.source)(cx) else { return div() };
+        if self.card == "l2hc" {
+            return div()
+                .flex()
+                .flex_col()
+                .gap(theme::S2)
+                .child(t("ui.codecs.l2hc_summary"))
+                .child(t("ui.codecs.l2hc_details"));
+        }
         let props = input.props();
         let view: SettingsView = settings_view(&self.v, &props);
         if let Some(bp) = &view.bitpool {
