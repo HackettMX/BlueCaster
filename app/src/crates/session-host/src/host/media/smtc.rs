@@ -63,8 +63,11 @@ fn name_from_aumid(aumid: &str) -> String {
     if let Some((_, file)) = s.rsplit_once(['\\', '/']) {
         s = file;
     }
-    if s.len() > 4 && s[s.len() - 4..].eq_ignore_ascii_case(".exe") {
-        s = &s[..s.len() - 4];
+    if let Some((stem, ext)) = s.rsplit_once('.')
+        && !stem.is_empty()
+        && ext.eq_ignore_ascii_case("exe")
+    {
+        s = stem;
     }
     if s.is_empty() { "Windows".into() } else { s.into() }
 }
@@ -543,6 +546,8 @@ mod tests {
         assert_eq!(name_from_aumid("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"), "SpotifyMusic");
         assert_eq!(name_from_aumid(r"C:\Program Files\foobar2000\foobar2000.exe"), "foobar2000");
         assert_eq!(name_from_aumid("Spotify.exe"), "Spotify");
+        assert_eq!(name_from_aumid("网易云音乐"), "网易云音乐");
+        assert_eq!(name_from_aumid("音乐.ExE"), "音乐");
         assert_eq!(name_from_aumid("chrome"), "chrome");
         assert_eq!(name_from_aumid(""), "Windows");
     }
