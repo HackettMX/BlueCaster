@@ -123,6 +123,14 @@ struct Fallback {
     streamed: bool,
     /// The fallback ran since the stream was asked for
     tried: bool,
+    /// Manual L2HC must report the failure rather than starting LE Audio.
+    manual_l2hc: bool,
+}
+
+impl Fallback {
+    fn can_try_other_mode(&self) -> bool {
+        !self.manual_l2hc && !self.streamed && !self.tried
+    }
 }
 
 pub struct CoreState {
@@ -2656,6 +2664,11 @@ fn same_after_auto_toggle(
     let Some(running) = codec::CodecKind::ALL.into_iter().find(|k| k.name() == info.codec) else {
         return false;
     };
+    // L2HC is manual and only discovered on request, not listed in the
+    // auto codecs. Treating it as an automatic fallback could skip a restart.
+    if !auto_now && codec::CodecKind::from_key(&p.codec) == Some(codec::CodecKind::L2hc) {
+        return false;
+    }
     // The profile's own: its codec when offered, else Auto in its order
     let chosen = codec::CodecKind::from_key(&p.codec).filter(offered).or_else(|| pick(p.order()));
     let auto = pick(p.order());
@@ -3045,7 +3058,7 @@ impl CoreState {
                 f.tried = false;
             }
             CoreStreamState::Reconnecting => f.streamed = true,
-            CoreStreamState::Error if !f.streamed && !f.tried => {
+            CoreStreamState::Error if f.can_try_other_mode() => {
                 let Some(other) = self.other_mode_profile() else { return };
                 f.tried = true;
                 drop(f);
@@ -4129,6 +4142,8 @@ impl CoreState {
     }
 
     fn begin_stream(&self, req: StreamRequest, profile: Option<String>) {
+        self.fallback.lock().unwrap_or_else(|e| e.into_inner()).manual_l2hc =
+            req.le.is_none() && req.codec == Some(codec::CodecKind::L2hc);
         // Measurements' channel options were for the stream before
         pipeline::measure::set_transform(None);
         *self.starting_profile.lock().unwrap_or_else(|e| e.into_inner()) = profile.clone();
@@ -7186,6 +7201,20 @@ mod tests {
     }
 
     #[test]
+    fn manual_l2hc_failure_does_not_switch_to_le_audio() {
+        let mut fallback = Fallback::default();
+        assert!(fallback.can_try_other_mode());
+        fallback.manual_l2hc = true;
+        assert!(!fallback.can_try_other_mode());
+        fallback.manual_l2hc = false;
+        fallback.tried = true;
+        assert!(!fallback.can_try_other_mode());
+        fallback.tried = false;
+        fallback.streamed = true;
+        assert!(!fallback.can_try_other_mode());
+    }
+
+    #[test]
     fn auto_select_on_or_off_keeps_a_stream_that_would_stay_the_same() {
         use bluecaster_core::stream::KnownCodecs;
         let profile = |codec: &str| CoreProfile { name: "WH".into(), codec: codec.into(), ..CoreProfile::default() };
@@ -7211,6 +7240,8 @@ mod tests {
         assert!(same(&streaming("LDAC"), &sq, true, true));
         // Turned off: AAC chosen while Auto streams LDAC
         assert!(!same(&streaming("LDAC"), &profile("aac"), false, false));
+        // L2HC is absent from the normal codec list, but must still be tried.
+        assert!(!same(&streaming("LDAC"), &profile("l2hc"), false, false));
         // A codec not offered falls back to the profile's order
         let order = CoreProfile { codec_order: vec!["aac".into()], ..profile("aptxhd") };
         assert!(same(&streaming("AAC"), &order, false, false));

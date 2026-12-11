@@ -810,18 +810,24 @@ pub(crate) fn choose_dual(entry: &AudioEntry, dual: &model::DualPicker, id: &str
         } else {
             cx.update(|cx| choose_codec(&side, &id, None, None, false, cx)).await
         };
-        // The mode it connects in first, for the next connection too
+        // Save the mode and manual selection together, before starting the
+        // other side. Global Auto-select would otherwise ignore its codec.
         let mode = if le { "le" } else { "classic" };
-        let set = cx.update(|cx| {
-            app::apply_settings(
-                move |s| {
-                    let m = s.device_modes.entry(address.clone()).or_default();
-                    m.default = mode.to_owned();
-                },
-                cx,
-            )
-        });
-        let ok = saved.is_some() && set.await.is_some();
+        let ok = saved.is_some()
+            && cx
+                .update(|cx| {
+                    app::apply_settings(
+                        move |s| {
+                            s.device_modes.entry(address).or_default().default = mode.to_owned();
+                            if !le {
+                                s.auto_codec = false;
+                            }
+                        },
+                        cx,
+                    )
+                })
+                .await
+                .is_some();
         // The other side starts in place of this one
         if ok
             && running
@@ -874,4 +880,84 @@ fn choose(entry: &AudioEntry, id: &str, cx: &mut App) {
         });
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::testing::{Answer, Harness, device, profile, snapshot};
+
+    const ADDR: &str = "0A:00:00:00:00:02";
+    const CLASSIC: &str = "Test Buds | SBC";
+    const LE: &str = "Test Buds | LE Audio";
+
+    fn state(dual: bool) -> Value {
+        let mut s = snapshot();
+        s["settings"]["auto_codec"] = json!(true);
+        let mut classic = device(ADDR, "Test Buds");
+        classic["codecs"] = json!(["sbc", "aac"]);
+        classic["codecs_on_request"] = json!(["l2hc"]);
+        s["devices"] = json!([classic]);
+        s["profiles"] = json!([profile(CLASSIC, ADDR, "Test Buds", json!({"codec": "sbc"}))]);
+        if dual {
+            let mut le = device(ADDR, "Test Buds");
+            le["le_audio"] = json!(true);
+            s["devices"].as_array_mut().unwrap().push(le);
+            s["profiles"].as_array_mut().unwrap().push(profile(LE, ADDR, "Test Buds", json!({"le_audio": true})));
+            s["stream"]["state"] = json!("streaming");
+            s["stream"]["profile"] = json!(LE);
+        }
+        s
+    }
+
+    #[gpui_kit::test]
+    fn quick_l2hc_selection_turns_auto_off_and_saves_manual_codec(cx: &mut TestAppContext) {
+        let mut h = Harness::start(cx, state(false));
+        cx.update(|cx| {
+            let snap = app::core(cx).read(cx).snap().unwrap();
+            let entry = audio_entries(snap).remove(0);
+            assert!(model::codec_picker(snap, &entry).choices.iter().any(|k| k == "l2hc"));
+            choose(&entry, "l2hc", cx);
+        });
+        h.settle(cx);
+        let actions = h.methods();
+        let auto_off = actions.iter().position(|m| m == "settings.set").unwrap();
+        let save = actions.iter().position(|m| m == "profile.save").unwrap();
+        assert!(auto_off < save, "{actions:?}");
+        assert_eq!(h.calls("settings.set")[0]["settings"]["auto_codec"], false);
+        let p = h.last_saved();
+        assert_eq!(p["codec"], "l2hc");
+        assert_eq!(p["codec_forced"], true);
+        assert_eq!(p["le_audio"], false);
+    }
+
+    #[gpui_kit::test]
+    fn switching_from_le_to_l2hc_disables_auto_before_starting_classic(cx: &mut TestAppContext) {
+        let mut h = Harness::start(cx, state(true));
+        h.answer("stream.start", Answer::Ok(Value::Null));
+        h.answer("settings.set", Answer::Hold);
+        cx.update(|cx| {
+            let snap = app::core(cx).read(cx).snap().unwrap();
+            let entry = audio_entries(snap).remove(0);
+            assert!(entry.le_audio);
+            let dual = model::dual_picker(snap, &entry).unwrap();
+            assert!(dual.classic_choices.iter().any(|k| k == "l2hc"));
+            choose_dual(&entry, &dual, "l2hc", cx);
+        });
+        h.settle(cx);
+        assert_eq!(h.calls("profile.save").len(), 1);
+        let p = h.last_saved();
+        assert_eq!(p["codec"], "l2hc");
+        assert_eq!(p["codec_forced"], true);
+        assert_eq!(p["le_audio"], false);
+        let settings = h.calls("settings.set")[0]["settings"].clone();
+        assert_eq!(settings["auto_codec"], false);
+        assert_eq!(settings["device_modes"][ADDR]["default"], "classic");
+        assert!(h.calls("stream.start").is_empty(), "started before settings were saved");
+        h.release(cx, "settings.set", Ok(Value::Null));
+        assert_eq!(h.calls("stream.start"), [json!({"profile": p["name"]})]);
+    }
 }

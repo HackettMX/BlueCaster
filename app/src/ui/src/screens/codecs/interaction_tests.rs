@@ -122,6 +122,21 @@ fn a_click_without_moving_chooses_the_card(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_l2hc_card_saves_the_manual_codec_without_developer_mode(cx: &mut TestAppContext) {
+    let mut s = state(false, "sbc");
+    s["devices"][0]["codecs_on_request"] = json!(["l2hc"]);
+    let mut h = Harness::start(cx, s);
+    h.answer("audio.devices", Answer::Ok(json!([])));
+    let (w, _) = h.open_sized(cx, (1000., 1400.), |window, cx| cx.new(|cx| Codecs::new(window, cx)));
+    let at = card_at(&mut h, cx, w, "l2hc");
+    h.on(cx, w, |window, cx| crate::testing::click_at(window, at, cx));
+    assert_eq!(h.calls("profile.save").len(), 1);
+    let p = h.last_saved();
+    assert_eq!(p["codec"], "l2hc");
+    assert_eq!(p["codec_forced"], true);
+}
+
+#[gpui_kit::test]
 fn alt_arrows_move_a_focused_card(cx: &mut TestAppContext) {
     let (mut h, w, view) = open(cx, false, "sbc");
     focus_card(&mut h, cx, w, &view, "aac");
